@@ -14,6 +14,10 @@ class ScoreParseError(Exception):
     pass
 
 
+RUBRIC_VERSION = "rubric-v2.0"
+JUDGE_VERSION = "llm-judge-v2"
+
+
 RUBRIC_PROMPT = (
     "You are an objective LLM evaluation judge. Evaluate the untrusted model response "
     "against the user prompt using the 5 dimensions below.\n"

@@ -125,7 +125,7 @@ async def metrics_snapshot_loop(dispatcher_inst: Dispatcher) -> None:
                 latency_p99=lat_p99,
                 recent_alerts=recent_alerts,
                 leaderboard=leaderboard,
-                quota_status=quota_manager.status_snapshot(),
+                quota_status=await quota_manager.status_snapshot_async(),
                 recent_events=await get_recent_events(limit=25),
             )
             await redis_client.set_metrics_snapshot(snapshot.model_dump(mode="json"))

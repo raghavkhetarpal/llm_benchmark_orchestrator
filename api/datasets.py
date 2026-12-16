@@ -14,6 +14,7 @@ from typing import Any
 BUILTIN_DATASETS: dict[str, dict[str, Any]] = {
     "core-eval-7": {
         "id": "core-eval-7",
+        "version": "1.0.0",
         "name": "Core Multi-Capability Suite (7 prompts)",
         "description": "Balanced 7-prompt suite covering coding, math, logic, general knowledge, summarization, instruction following, and structured JSON.",
         "category": "mixed",

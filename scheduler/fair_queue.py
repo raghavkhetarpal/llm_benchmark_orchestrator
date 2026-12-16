@@ -7,8 +7,9 @@ and consume() after dispatching. refill() is called on a time interval by
 the dispatcher — there is no auto-refill inside can_dispatch().
 """
 
+import collections
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 
 class WeightedFairQueue:
@@ -98,6 +99,115 @@ class WeightedFairQueue:
             for model in self._tokens:
                 capacity = self._model_weights.get(model, self._default_tokens)
                 self._tokens[model] = capacity
+
+    def get_tokens(self, model: str) -> int:
+        """Return remaining tokens for a model."""
+        with self._lock:
+            return self._tokens.get(model, self._default_tokens)
+
+
+def jains_fairness_index(values: list[float]) -> float:
+    """
+    Compute Jain's Fairness Index over non-negative service/throughput values.
+    Returns 1.0 when all queues receive equal share, approaching 1/n under total starvation.
+    """
+    if not values:
+        return 1.0
+    total = sum(values)
+    sq_sum = sum(v * v for v in values)
+    if sq_sum == 0.0:
+        return 1.0
+    return round((total * total) / (len(values) * sq_sum), 4)
+
+
+def max_min_ratio(values: list[float]) -> float:
+    """Return min(values) / max(values) in [0.0, 1.0], or 1.0 if max == 0."""
+    if not values:
+        return 1.0
+    mx = max(values)
+    if mx <= 0.0:
+        return 1.0
+    return round(min(values) / mx, 4)
+
+
+class DeficitRoundRobinScheduler:
+    """
+    Deficit Round Robin (DRR) scheduler for heterogeneous-cost LLM jobs.
+
+    Fairness unit: normalized token/service cost (`max(1.0, estimated_tokens / 100.0)`).
+    Each active queue (keyed by model or tenant) accumulates `quantum` credits per
+    round and can dispatch head-of-line work whenever `deficit >= cost`.
+    """
+
+    def __init__(
+        self,
+        default_quantum: float = 4.0,
+        quanta: Optional[dict[str, float]] = None,
+        max_deficit: float = 20.0,
+    ) -> None:
+        self._default_quantum = default_quantum
+        self._quanta = dict(quanta or {})
+        self._max_deficit = max_deficit
+        self._queues: dict[str, collections.deque[tuple[dict[str, Any], float]]] = {}
+        self._deficits: dict[str, float] = {}
+        self._active_order: collections.deque[str] = collections.deque()
+        self._served_cost: dict[str, float] = collections.defaultdict(float)
+        self._lock = threading.Lock()
+
+    def enqueue(self, queue_key: str, item: dict[str, Any], cost: float = 1.0) -> None:
+        unit_cost = max(0.5, float(cost))
+        with self._lock:
+            if queue_key not in self._queues:
+                self._queues[queue_key] = collections.deque()
+                self._deficits[queue_key] = 0.0
+            was_empty = len(self._queues[queue_key]) == 0
+            self._queues[queue_key].append((item, unit_cost))
+            if was_empty:
+                self._active_order.append(queue_key)
+
+    def dequeue_next(self) -> Optional[tuple[str, dict[str, Any], float]]:
+        """
+        Advance DRR rounds until an item is dispatched or all active queues
+        have been inspected without enough deficit (bounded O(N) per call).
+        """
+        with self._lock:
+            if not self._active_order:
+                return None
+
+            # Allow up to enough rounds to cover the smallest head cost
+            max_scans = max(len(self._active_order) * 4, 4)
+            scans = 0
+            while self._active_order and scans < max_scans:
+                scans += 1
+                key = self._active_order[0]
+                q = self._queues.get(key)
+                if not q:
+                    self._active_order.popleft()
+                    self._deficits[key] = 0.0
+                    continue
+
+                quantum = self._quanta.get(key, self._default_quantum)
+                self._deficits[key] = min(self._max_deficit, self._deficits.get(key, 0.0) + quantum)
+                head_item, head_cost = q[0]
+                if self._deficits[key] >= head_cost:
+                    q.popleft()
+                    self._deficits[key] -= head_cost
+                    self._served_cost[key] += head_cost
+                    if not q:
+                        self._active_order.popleft()
+                        self._deficits[key] = 0.0
+                    return key, head_item, head_cost
+                # Not enough deficit yet: rotate to back of active list
+                self._active_order.rotate(-1)
+            return None
+
+    def total_queued(self) -> int:
+        with self._lock:
+            return sum(len(q) for q in self._queues.values())
+
+    def served_summary(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._served_cost)
 
     def get_tokens(self, model: str) -> int:
         """Return the current token count for a model (for observability)."""

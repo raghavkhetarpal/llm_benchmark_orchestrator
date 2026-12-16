@@ -13,6 +13,7 @@ import copy
 from datetime import datetime, timezone
 import json
 import os
+import random
 import time
 from typing import Any, Optional
 import uuid
@@ -97,6 +98,7 @@ class Dispatcher:
         self._last_refill: float = time.monotonic()
         self._last_reclaim: float = time.monotonic()
         self._reclaim_interval_s: float = float(os.getenv("RECLAIM_INTERVAL_S", "15.0"))
+        self._max_in_flight: int = int(os.getenv("MAX_IN_FLIGHT_TASKS", "32"))
         self._consumer = redis_streams.default_consumer_name()
         self._backend = os.getenv("JOB_QUEUE_BACKEND", "redis_streams").strip().lower()
         self._crash_hook = None  # Optional async/sync hook(stage, job_id, model) for crash testing
@@ -109,11 +111,7 @@ class Dispatcher:
         if self._running:
             return
         if self._backend == "redis_streams":
-            try:
-                await redis_streams.ensure_groups()
-            except Exception as exc:
-                logger.warning("redis_streams_unavailable_falling_back_to_heap", error=str(exc))
-                self._backend = "memory"
+            await redis_streams.ensure_groups()
         self._running = True
         self._task = asyncio.create_task(self._dispatch_loop())
         logger.info("dispatcher_started", backend=self._backend, consumer=self._consumer)
@@ -164,6 +162,10 @@ class Dispatcher:
                             )
                             self._in_flight.add(task)
                             task.add_done_callback(self._in_flight.discard)
+
+                    if len(self._in_flight) >= self._max_in_flight:
+                        await asyncio.sleep(0.05)
+                        continue
 
                     item = await redis_streams.read_next_job(self._consumer, block_ms=100)
                     if item is None:
@@ -263,31 +265,7 @@ class Dispatcher:
         job_uuid = uuid.UUID(job_id_str)
         expected_models = job.get("original_models") or job.get("models", [model])
 
-        # 1. Quota & fair-queue check
-        q_ok, q_reason = quota_manager.can_dispatch(model)
-        if not q_ok:
-            if q_reason and q_reason.startswith("daily_quota_exhausted"):
-                await self._handle_terminal_failure(
-                    job, model, expected_models,
-                    WorkerError(q_reason, model=model, job_id=job_id_str, is_retryable=False, error_kind="quota_exhausted"),
-                )
-                return
-            await asyncio.sleep(0.5)
-            requeue_job = copy.deepcopy(job)
-            requeue_job["models"] = [model]
-            requeue_job["original_models"] = expected_models
-            await self._requeue(requeue_job)
-            return
-
-        if not self._fair.can_dispatch(model):
-            await asyncio.sleep(0.25)
-            requeue_job = copy.deepcopy(job)
-            requeue_job["models"] = [model]
-            requeue_job["original_models"] = expected_models
-            await self._requeue(requeue_job)
-            return
-
-        # 2. Idempotency guard (let DB failures propagate so stream message stays pending)
+        # 1. Idempotency guard (let DB failures propagate so stream message stays pending)
         pool_pg = await postgres.get_pool()
         existing = await pool_pg.fetchrow(
             "SELECT 1 FROM results WHERE job_id = $1 AND model = $2",
@@ -305,18 +283,47 @@ class Dispatcher:
             )
             return
 
+        # 2. Fair-queue & global Redis-backed quota check
+        if not self._fair.can_dispatch(model):
+            await asyncio.sleep(0.25 + random.uniform(0.05, 0.2))
+            requeue_job = copy.deepcopy(job)
+            requeue_job["models"] = [model]
+            requeue_job["original_models"] = expected_models
+            await self._requeue(requeue_job)
+            return
+
+        q_ok, q_reason = await quota_manager.try_acquire_async(model)
+        if not q_ok:
+            if q_reason and q_reason.startswith("daily_quota_exhausted"):
+                await self._handle_terminal_failure(
+                    job, model, expected_models,
+                    WorkerError(q_reason, model=model, job_id=job_id_str, is_retryable=False, error_kind="quota_exhausted"),
+                )
+                return
+            wait_s = 0.75
+            if q_reason and q_reason.startswith("cooldown_") and q_reason.endswith("s"):
+                try:
+                    wait_s = min(max(float(q_reason[len("cooldown_"):-1]), 0.5), 3.0)
+                except ValueError:
+                    wait_s = 1.0
+            await asyncio.sleep(wait_s + random.uniform(0.05, 0.25))
+            requeue_job = copy.deepcopy(job)
+            requeue_job["models"] = [model]
+            requeue_job["original_models"] = expected_models
+            await self._requeue(requeue_job)
+            return
+
         self._fair.consume(model)
-        quota_manager.record_dispatch(model)
         worker_pool = pool_registry[model]
+        await postgres.update_job_status(job_uuid, "running")
 
         try:
-            await postgres.update_job_status(job_uuid, "running")
             await emit_lifecycle_event("Executing", job_id_str, model=model, detail="Calling provider API")
             await redis_streams.increment_provider_attempt(job_id_str, model)
             response_text, metrics = await worker_pool.submit(job)
             await redis_streams.increment_provider_response_returned(job_id_str, model)
             self._maybe_crash("after_provider_before_db", job_id_str, model)
-            quota_manager.record_usage(model, metrics.tokens_used)
+            await quota_manager.record_usage_async(model, metrics.tokens_used)
 
             await self._persist_and_score(
                 job=job,
@@ -461,7 +468,7 @@ class Dispatcher:
         expected_models: list[str],
     ) -> None:
         if exc.error_kind in ("rate_limit", "quota_exhausted"):
-            quota_manager.record_rate_limit(
+            await quota_manager.record_rate_limit_async(
                 model,
                 retry_after_s=exc.retry_after_s,
                 is_daily=(exc.error_kind == "quota_exhausted"),

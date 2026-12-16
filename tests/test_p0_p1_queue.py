@@ -166,7 +166,7 @@ class TestPersistenceAndAckGuarantees:
         ack_mock = AsyncMock(return_value=True)
         with (
             patch("scheduler.dispatcher.postgres.get_job", new=AsyncMock(return_value={"status": "queued"})),
-            patch("scheduler.dispatcher.quota_manager.can_dispatch", return_value=(True, None)),
+            patch("scheduler.dispatcher.quota_manager.try_acquire_async", new=AsyncMock(return_value=(True, None))),
             patch("scheduler.dispatcher.postgres.get_pool", new=AsyncMock(side_effect=ConnectionError("pg down"))),
             patch("scheduler.dispatcher.redis_streams.ack_if_owner", new=ack_mock),
         ):
@@ -197,9 +197,8 @@ class TestPersistenceAndAckGuarantees:
             patch("scheduler.dispatcher.postgres.get_job", new=AsyncMock(return_value={"status": "queued"})),
             patch("scheduler.dispatcher.postgres.get_pool", new=AsyncMock(return_value=fake_pool)),
             patch("scheduler.dispatcher.postgres.update_job_status", new=AsyncMock()),
-            patch("scheduler.dispatcher.quota_manager.can_dispatch", return_value=(True, None)),
-            patch("scheduler.dispatcher.quota_manager.record_dispatch"),
-            patch("scheduler.dispatcher.quota_manager.record_usage"),
+            patch("scheduler.dispatcher.quota_manager.try_acquire_async", new=AsyncMock(return_value=(True, None))),
+            patch("scheduler.dispatcher.quota_manager.record_usage_async", new=AsyncMock()),
             patch("scheduler.dispatcher.redis_streams.increment_provider_attempt", new=AsyncMock(return_value=1)),
             patch("scheduler.dispatcher.redis_streams.increment_provider_response_returned", new=AsyncMock(return_value=1)),
             patch("scheduler.dispatcher.postgres.persist_result_and_score_tx", new=AsyncMock(side_effect=RuntimeError("tx commit failed"))),
@@ -234,9 +233,8 @@ class TestPersistenceAndAckGuarantees:
             patch("scheduler.dispatcher.postgres.get_job", new=AsyncMock(return_value={"status": "queued"})),
             patch("scheduler.dispatcher.postgres.get_pool", new=AsyncMock(return_value=fake_pool)),
             patch("scheduler.dispatcher.postgres.update_job_status", new=AsyncMock()),
-            patch("scheduler.dispatcher.quota_manager.can_dispatch", return_value=(True, None)),
-            patch("scheduler.dispatcher.quota_manager.record_dispatch"),
-            patch("scheduler.dispatcher.quota_manager.record_usage"),
+            patch("scheduler.dispatcher.quota_manager.try_acquire_async", new=AsyncMock(return_value=(True, None))),
+            patch("scheduler.dispatcher.quota_manager.record_usage_async", new=AsyncMock()),
             patch("scheduler.dispatcher.redis_streams.increment_provider_attempt", new=AsyncMock(return_value=1)),
             patch("scheduler.dispatcher.redis_streams.increment_provider_response_returned", new=AsyncMock(return_value=1)),
             patch("scheduler.dispatcher.postgres.persist_result_and_score_tx", new=AsyncMock(return_value={"inserted": True, "result_id": uuid.uuid4()})),
@@ -296,4 +294,74 @@ class TestStaleConsumerFencing:
             for s in redis_streams.get_streams():
                 await client.delete(s)
             await client.delete(f"{prefix}:enqueued:{job_id}")
+            await redis_client.close_client()
+
+
+class TestSharedQuotaManager:
+    @pytest.mark.asyncio
+    async def test_redis_quota_enforces_rpm_and_cooldown_atomically(self, monkeypatch):
+        from scheduler.quota_manager import QuotaManager, _quota_prefix
+        from workers.registry import MODEL_REGISTRY, PROVIDER_REGISTRY, ModelSpec, ProviderSpec
+
+        prefix = f"orchestrator:test_quota:{uuid.uuid4().hex[:8]}"
+        monkeypatch.setenv("REDIS_STREAM_PREFIX", prefix)
+        monkeypatch.setenv("REDIS_URL", "redis://localhost:6380")
+        monkeypatch.setattr(redis_client, "_client", None)
+        client = await redis_client.get_client()
+
+        PROVIDER_REGISTRY["test_qprov"] = ProviderSpec(
+            provider="test_qprov",
+            display_name="Test Quota Provider",
+            credential_env_var="PATH",
+            free_tier=True,
+            requires_billing=False,
+            enabled_by_default=True,
+            docs_url="",
+            default_concurrency=4,
+            rpm_limit=3,
+            tpm_limit=10000,
+            rpd_limit=100,
+        )
+        MODEL_REGISTRY["test-qmodel"] = ModelSpec(
+            model_id="test-qmodel",
+            provider="test_qprov",
+            display_name="Test Quota Model",
+            family="test",
+            availability="active",
+            free_tier=True,
+            requires_billing=False,
+            enabled_by_default=True,
+            concurrency=4,
+            rpm_limit=3,
+        )
+
+        qm1 = QuotaManager()
+        qm2 = QuotaManager()
+        try:
+            # Two independent QuotaManager instances (simulating 2 worker processes)
+            r1 = await qm1.try_acquire_async("test-qmodel", estimated_tokens=100)
+            r2 = await qm2.try_acquire_async("test-qmodel", estimated_tokens=100)
+            r3 = await qm1.try_acquire_async("test-qmodel", estimated_tokens=100)
+            r4 = await qm2.try_acquire_async("test-qmodel", estimated_tokens=100)
+
+            assert r1[0] is True
+            assert r2[0] is True
+            assert r3[0] is True
+            assert r4 == (False, "rpm_limit")
+
+            snap = await qm1.status_snapshot_async()
+            assert snap["test_qprov"]["rpm_used"] == 3
+            assert snap["test_qprov"]["throttles"] == 1
+
+            # Cooldown set by worker 2 blocks worker 1
+            await qm2.record_rate_limit_async("test-qmodel", retry_after_s=2.0, is_daily=False)
+            r5 = await qm1.try_acquire_async("test-qmodel", estimated_tokens=100)
+            assert r5[0] is False
+            assert r5[1] and r5[1].startswith("cooldown_")
+        finally:
+            PROVIDER_REGISTRY.pop("test_qprov", None)
+            MODEL_REGISTRY.pop("test-qmodel", None)
+            pfx = _quota_prefix()
+            async for k in client.scan_iter(f"{pfx}:test_qprov:*"):
+                await client.delete(k)
             await redis_client.close_client()

@@ -446,6 +446,8 @@ async def insert_score(
     rationale: Optional[str] = None,
     judge_model: Optional[str] = None,
     deterministic_passed: Optional[bool] = None,
+    rubric_version: str = "rubric-v2.0",
+    judge_version: str = "llm-judge-v2",
 ) -> dict:
     pool = await get_pool()
     row = await pool.fetchrow(
@@ -494,6 +496,8 @@ async def persist_result_and_score_tx(
     rationale: Optional[str] = None,
     judge_model: Optional[str] = None,
     deterministic_passed: Optional[bool] = None,
+    rubric_version: str = "rubric-v2.0",
+    judge_version: str = "llm-judge-v2",
 ) -> dict:
     """
     Atomically persist result + score in one PostgreSQL transaction.
@@ -542,9 +546,10 @@ async def persist_result_and_score_tx(
                     """
                     INSERT INTO scores (
                         score_id, result_id, model, accuracy, relevance, coherence,
-                        safety, conciseness, created_at, rationale, judge_model, deterministic_passed
+                        safety, conciseness, created_at, rationale, judge_model,
+                        deterministic_passed, rubric_version, judge_version
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10, $11)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10, $11, $12, $13)
                     """,
                     score_id,
                     result_id,
@@ -557,6 +562,8 @@ async def persist_result_and_score_tx(
                     rationale,
                     judge_model,
                     deterministic_passed,
+                    rubric_version,
+                    judge_version,
                 )
             return {"inserted": True, "result_id": str(result_id)}
 

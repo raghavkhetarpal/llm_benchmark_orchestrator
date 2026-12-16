@@ -71,7 +71,7 @@ async def get_score_trends(
 
 @router.get("/metrics/quota")
 async def get_quota_status():
-    return {"providers": quota_manager.status_snapshot()}
+    return {"providers": await quota_manager.status_snapshot_async()}
 
 
 @router.get("/metrics/events")
