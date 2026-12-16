@@ -9,7 +9,7 @@ from api.main import app, lifespan
 from db.postgres import get_pool
 
 # Use a reasonably fast model for integration testing to avoid long test runs
-TEST_MODEL = "llama-3.1-8b-instant"
+TEST_MODEL = "qwen/qwen3.8-27b"
 TEST_PROMPT = "This is an integration test. Reply with 'OK'."
 
 import subprocess
@@ -21,7 +21,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Use a reasonably fast model for integration testing to avoid long test runs
-TEST_MODEL = "llama-3.1-8b-instant"
+TEST_MODEL = "qwen/qwen3.8-27b"
 TEST_PROMPT = "This is an integration test. Reply with 'OK'."
 
 import asyncpg
@@ -35,7 +35,7 @@ def run_server():
     # Wait for server to start
     for _ in range(30):
         try:
-            httpx.get("http://127.0.0.1:8001/health/live")
+            httpx.get("http://127.0.0.1:8001/health")
             break
         except httpx.ConnectError:
             time.sleep(1)
@@ -101,7 +101,7 @@ async def test_multi_model_success():
         # Submit
         payload = {
             "prompt": TEST_PROMPT,
-            "models": [TEST_MODEL, "llama-3.3-70b-versatile"], # Two distinct valid models
+            "models": [TEST_MODEL, "openai/gpt-oss-20b"], # Two distinct valid models
             "priority": 5
         }
         res = await client.post("/benchmark/run", json=payload)

@@ -32,6 +32,7 @@ class JobMetrics:
     tokens_used: Optional[int] = None
     retry_count: int = 0
     error: Optional[str] = None
+    served_model: Optional[str] = None
 
     def to_dict(self) -> dict:
         """

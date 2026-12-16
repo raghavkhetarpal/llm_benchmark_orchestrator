@@ -1,13 +1,9 @@
 """
 api/schemas.py — Pydantic models for all API request/response shapes.
-
-Every field name and type matches the JSON shapes in API_SPEC.md exactly.
-ScoreBreakdown.total is a computed_field (not stored) — the DB handles
-storage via a GENERATED ALWAYS AS column.
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, computed_field
 
@@ -17,7 +13,6 @@ from pydantic import BaseModel, Field, computed_field
 # =============================================================================
 
 class RubricConfig(BaseModel):
-    """Which scoring dimensions to evaluate. Defaults to all five enabled."""
     accuracy: bool = True
     relevance: bool = True
     coherence: bool = True
@@ -27,18 +22,49 @@ class RubricConfig(BaseModel):
 
 class BenchmarkJob(BaseModel):
     """POST /benchmark/run — request body."""
-    prompt: str
-    models: list[str]
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    models: list[str] = Field(..., min_length=1, max_length=6)
     rubric: Optional[RubricConfig] = None
     priority: int = Field(default=5, ge=1, le=10)
+    category: str = Field(default="general", max_length=64)
+    reference_answer: Optional[str] = Field(default=None, max_length=4000)
+    deterministic_check: Optional[str] = Field(default=None, max_length=32)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=1024, ge=32, le=2048)
 
 
 class CompareRequest(BaseModel):
     """POST /benchmark/compare — request body."""
-    prompt_a: str
-    prompt_b: str
-    models: list[str]
+    prompt_a: str = Field(..., min_length=1, max_length=12000)
+    prompt_b: str = Field(..., min_length=1, max_length=12000)
+    models: list[str] = Field(..., min_length=1, max_length=6)
     priority: int = Field(default=5, ge=1, le=10)
+    category: str = Field(default="general", max_length=64)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=1024, ge=32, le=2048)
+
+
+class ExperimentItemInput(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    category: str = Field(default="general", max_length=64)
+    reference_answer: Optional[str] = None
+    deterministic_check: Optional[str] = None
+
+
+class ExperimentCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    models: list[str] = Field(..., min_length=1, max_length=6)
+    dataset_id: Optional[str] = None
+    items: Optional[list[ExperimentItemInput]] = None
+    priority: int = Field(default=6, ge=1, le=10)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=1024, ge=32, le=2048)
+
+
+class DatasetValidateRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=200000)
+    format: str = Field(default="auto")
 
 
 # =============================================================================
@@ -46,7 +72,6 @@ class CompareRequest(BaseModel):
 # =============================================================================
 
 class JobSubmitResponse(BaseModel):
-    """POST /benchmark/run — 202 Accepted response."""
     job_id: str
     status: str
     queued_at: datetime
@@ -54,7 +79,6 @@ class JobSubmitResponse(BaseModel):
 
 
 class CompareResponse(BaseModel):
-    """POST /benchmark/compare — 202 Accepted response."""
     comparison_id: str
     job_id_a: str
     job_id_b: str
@@ -62,17 +86,14 @@ class CompareResponse(BaseModel):
 
 
 class ScoreBreakdown(BaseModel):
-    """
-    Scoring breakdown for a single model result.
-
-    total is a computed_field: (accuracy + relevance + coherence + safety + conciseness) / 5.0
-    Storage is handled by the DB's GENERATED ALWAYS AS column.
-    """
     accuracy: Optional[int] = None
     relevance: Optional[int] = None
     coherence: Optional[int] = None
     safety: Optional[int] = None
     conciseness: Optional[int] = None
+    rationale: Optional[str] = None
+    judge_model: Optional[str] = None
+    deterministic_passed: Optional[bool] = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -80,64 +101,65 @@ class ScoreBreakdown(BaseModel):
         values = [self.accuracy, self.relevance, self.coherence, self.safety, self.conciseness]
         if any(v is None for v in values):
             return None
-        return round(sum(values) / 5.0, 1)
+        return round(sum(values) / 5.0, 2)  # type: ignore[arg-type]
 
 
 class JobResult(BaseModel):
-    """Single model result within a job status response."""
     model: str
+    provider: Optional[str] = None
+    served_model: Optional[str] = None
     response: Optional[str] = None
     latency_ms: Optional[int] = None
     tokens_used: Optional[int] = None
     retry_count: int = 0
+    error_kind: Optional[str] = None
+    error_message: Optional[str] = None
     scores: Optional[ScoreBreakdown] = None
 
 
 class JobStatusResponse(BaseModel):
-    """GET /benchmark/{job_id} — full response with results and alerts."""
     job_id: str
     status: str
     prompt: str
+    category: str = "general"
+    experiment_id: Optional[str] = None
     created_at: datetime
     completed_at: Optional[datetime] = None
     results: list[JobResult] = []
     winner: Optional[str] = None
+    fastest_model: Optional[str] = None
     regression_alerts: list["Alert"] = []
 
 
 class ScoresResponse(BaseModel):
-    """GET /benchmark/{job_id}/scores — scores-only response."""
     job_id: str
     scores: dict[str, ScoreBreakdown]
     leaderboard: list[str]
 
 
 # =============================================================================
-# Metrics Models
+# Metrics & Alerts Models
 # =============================================================================
 
 class LatencyStats(BaseModel):
-    """Per-model latency stats."""
     p50_ms: Optional[int] = None
+    p95_ms: Optional[int] = None
     p99_ms: Optional[int] = None
     sample_count: int = 0
 
 
 class LatencyResponse(BaseModel):
-    """GET /metrics/latency — response."""
     window: str
     latency: dict[str, LatencyStats]
 
 
 class WorkerUtilization(BaseModel):
-    """Per-model worker utilization stats."""
     active: int
     capacity: int
     utilization_pct: float
 
 
 class QueueResponse(BaseModel):
-    """GET /metrics/queue — response."""
     queue_depth: int
     jobs_by_priority: dict[str, int]
     dead_letter_count: int
@@ -145,7 +167,6 @@ class QueueResponse(BaseModel):
 
 
 class WinRateEntry(BaseModel):
-    """Single model entry in the win-rate leaderboard."""
     model: str
     wins: int
     ties: int
@@ -154,39 +175,30 @@ class WinRateEntry(BaseModel):
 
 
 class WinRateResponse(BaseModel):
-    """GET /metrics/win-rate — response."""
     window: str
     total_jobs: int
     leaderboard: list[WinRateEntry]
 
 
-# =============================================================================
-# Alerts
-# =============================================================================
-
 class Alert(BaseModel):
-    """Regression alert — used in GET /alerts and in JobStatusResponse."""
     alert_id: str
     model: str
+    category: str = "general"
     metric: str
     window_avg: float
     current_val: float
     delta: float
     delta_pct: float
+    severity: str = "warning"
+    job_id: Optional[str] = None
     fired_at: datetime
 
 
 class AlertsResponse(BaseModel):
-    """GET /alerts — response wrapper."""
     alerts: list[Alert]
 
 
-# =============================================================================
-# WebSocket
-# =============================================================================
-
 class MetricsSnapshot(BaseModel):
-    """WS /ws/metrics — server → client push message (every 2s)."""
     ts: datetime
     queue_depth: int
     worker_utilization: dict[str, int]
@@ -196,30 +208,21 @@ class MetricsSnapshot(BaseModel):
     latency_p99: dict[str, int]
     recent_alerts: list[Alert] = []
     leaderboard: list[WinRateEntry] = []
+    quota_status: dict[str, Any] = {}
+    recent_events: list[dict[str, Any]] = []
 
-
-# =============================================================================
-# Health
-# =============================================================================
 
 class HealthResponse(BaseModel):
-    """GET /health — response."""
     status: str
     postgres: str
     redis: str
     worker_pools: dict[str, str]
 
 
-# =============================================================================
-# Error
-# =============================================================================
-
 class ErrorResponse(BaseModel):
-    """Standard error envelope."""
     error: str
     message: str
     status_code: int
 
 
-# Resolve forward references
 JobStatusResponse.model_rebuild()

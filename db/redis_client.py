@@ -1,25 +1,19 @@
 """
-db/redis_client.py — Redis client for job queue operations and WebSocket cache.
+db/redis_client.py — Redis client for WebSocket metrics cache and health checks.
 
-Uses redis.asyncio (the modern async Redis client, formerly aioredis).
-All JSON parsing uses json.loads() — no regex.
+Job queuing is handled exclusively by scheduler/redis_streams.py (durable)
+or scheduler/heap_queue.py (explicit memory test/dev adapter).
 """
 
 import json
 import os
-from typing import Any, Optional
+from typing import Optional
 
 import redis.asyncio as aioredis
 
 
-# ---------------------------------------------------------------------------
-# Connection
-# ---------------------------------------------------------------------------
-
 _client: Optional[aioredis.Redis] = None
 
-# Redis key constants
-QUEUE_KEY = "orchestrator:job_queue"
 METRICS_SNAPSHOT_KEY = "orchestrator:metrics_snapshot"
 METRICS_TTL_S = 5
 
@@ -47,66 +41,15 @@ async def close_client() -> None:
         _client = None
 
 
-# ---------------------------------------------------------------------------
-# Job Queue Operations (Redis Sorted Set)
-# ---------------------------------------------------------------------------
-
-async def push_job_to_queue(job_id: str, priority: float) -> None:
-    """
-    Add a job to the priority queue using ZADD on a sorted set.
-
-    The score is the priority value — lower score = higher priority,
-    matching the min-heap semantics of the scheduler.
-    """
-    client = await get_client()
-    await client.zadd(QUEUE_KEY, {job_id: priority})
-
-
-async def pop_job_from_queue() -> Optional[str]:
-    """
-    Pop the highest-priority (lowest-score) job from the queue using ZPOPMIN.
-
-    Returns the job_id string, or None if the queue is empty.
-    """
-    client = await get_client()
-    result = await client.zpopmin(QUEUE_KEY, count=1)
-    if not result:
-        return None
-    # zpopmin returns list of (member, score) tuples
-    job_id, _score = result[0]
-    return job_id
-
-
-async def get_queue_depth() -> int:
-    """Return the current number of jobs in the queue."""
-    client = await get_client()
-    return await client.zcard(QUEUE_KEY)
-
-
-# ---------------------------------------------------------------------------
-# WebSocket Metrics Cache
-# ---------------------------------------------------------------------------
-
 async def set_metrics_snapshot(data: dict) -> None:
-    """
-    Store a metrics snapshot as a JSON string in Redis with a TTL.
-
-    The dashboard WebSocket handler reads from this key — O(1) — rather
-    than querying PostgreSQL on every push, decoupling read load from
-    the write path.
-    """
+    """Store a metrics snapshot as a JSON string in Redis with a TTL."""
     client = await get_client()
     serialized = json.dumps(data, default=str)
     await client.set(METRICS_SNAPSHOT_KEY, serialized, ex=METRICS_TTL_S)
 
 
 async def get_metrics_snapshot() -> Optional[dict]:
-    """
-    Read and parse the current metrics snapshot from Redis.
-
-    Returns the parsed dict, or None if no snapshot exists (expired or unset).
-    Uses json.loads() for parsing — no regex.
-    """
+    """Read and parse the current metrics snapshot from Redis."""
     client = await get_client()
     raw = await client.get(METRICS_SNAPSHOT_KEY)
     if raw is None:
@@ -114,14 +57,10 @@ async def get_metrics_snapshot() -> Optional[dict]:
     return json.loads(raw)
 
 
-# ---------------------------------------------------------------------------
-# Health check
-# ---------------------------------------------------------------------------
-
 async def ping() -> bool:
-    """Ping Redis to verify connectivity."""
+    """Return True if Redis responds to PING, False otherwise."""
     try:
         client = await get_client()
-        return await client.ping()
+        return bool(await client.ping())
     except Exception:
         return False

@@ -1,123 +1,145 @@
-# Distributed LLM Benchmark Orchestrator
+# ModelBench — LLM Evaluation, Benchmarking & Observability Platform
 
-A distributed task orchestrator for evaluating Large Language Models (LLMs) across multiple providers (Groq, OpenAI, Gemini). Built to demonstrate distributed systems principles, concurrency control, and synchronization for a Google SWE internship application.
+> **ModelBench** transforms a distributed Python `asyncio` benchmark orchestrator into a full-stack LLM evaluation platform with a Next.js + TypeScript web interface, centralized free-tier model registry, Redis Streams durable job queue, LLM-as-a-judge rubric scoring, category-aware regression detection, and an isolated Interactive Demo Mode.
+
+![ModelBench Playground & Rubric Visualizations](docs/screenshots/playground_charts.png)
+
+---
+
+## Problem Statement & Target Users
+
+AI engineers and platform teams choosing between LLMs face three recurring questions:
+1. **Quality:** Which model produces better responses for a specific task category (coding, math, structured JSON, summarization)?
+2. **Latency & Reliability:** How do p50/p95/p99 latencies, token usage, and upstream rate-limit/503 failure rates compare across providers?
+3. **Stability:** Does a prompt edit improve scores (A/B testing), and is a model's quality degrading over time (regression monitoring)?
+
+---
 
 ## Architecture
 
-The system accepts benchmarking jobs via a REST API, queues them based on priority, and dispatches them asynchronously to specific LLM provider pools. Provider calls are strictly throttled using a token-bucket fair queue and bounded semaphores to prevent API rate limit violations. Completed responses are routed to a deterministic LLM-as-a-judge evaluator for scoring, persisted to PostgreSQL, and streamed via WebSockets to a live dashboard.
-
 ```mermaid
-graph TD
-    Client[Client] -->|POST /benchmark/run| API[FastAPI Layer]
-    API -->|Push| Heap[In-Memory Priority Queue]
-    Heap -->|Pop| Dispatcher[Async Dispatcher]
-    Dispatcher -->|Check Limits| FairQueue[Token Bucket / Weighted Fair Queue]
-    FairQueue -->|Acquire| Workers[Worker Pools]
-    
-    subgraph Pools
-        Workers --> Groq[Groq API]
-        Workers --> OpenAI[OpenAI API]
-        Workers --> Gemini[Gemini API]
-    end
-    
-    Workers -->|Result| Judge[LLM Judge / Evaluator]
-    Judge -->|Score| DB[(PostgreSQL / TimescaleDB)]
-    DB -->|Snapshot Task| Redis[(Redis Metrics Snapshot Cache)]
-    WS[WebSocket Handler] -->|Poll 2s Interval| Redis
-    WS -->|Real-time Updates| Dashboard[Streamlit Dashboard]
+graph LR
+    UI["Next.js 15 Frontend (frontend/)<br/>10 Views + Recharts + Demo Mode"] -->|"REST / WS"| API["FastAPI Backend (api/main.py)<br/>Rate Limit + CORS + Registry"]
+    API -->|"XADD (high/normal/low)"| Redis["Redis 7<br/>Streams + Metrics Cache + Events"]
+    API -->|"asyncpg"| PG["PostgreSQL 15 + TimescaleDB<br/>5 Tables + Hypertable"]
+    Redis -->|"XREADGROUP / XAUTOCLAIM"| Worker["Dispatcher & Worker Runner<br/>QuotaManager + FairQueue + Backoff"]
+    Worker -->|"Semaphore Bounded"| Providers["Groq · Google Gemini · OpenRouter<br/>(OpenAI BYOK disabled by default)"]
+    Worker -->|"Isolated Judge Semaphore"| Judge["LLM-as-a-Judge Chain<br/>gpt-oss-120b → qwen3.8-27b → gemini-3.5-flash-lite"]
+    Judge --> PG
 ```
 
-## Tech Stack
+### Job Execution Lifecycle
 
-*   **Backend:** Python 3.12, FastAPI, `asyncio`, `structlog` (for structured JSON telemetry).
-*   **Concurrency & Synchronization:**
-    *   **In-Process Priority Queue:** Job scheduling uses a thread-safe binary heap (`heapq` + `threading.Condition`).
-    *   **Weighted Fair Queue:** Provider limits are managed via per-model token buckets.
-    *   **Resiliency:** Dead Letter Queue (DLQ) + exponential backoff retry cycles.
-    *   **Worker Pools:** Pure `asyncio` (non-blocking I/O) with bounded semaphores; no threads or multiprocessing.
-*   **Databases:** 
-    *   **PostgreSQL + TimescaleDB:** Primary storage, leveraging TimescaleDB hypertables and continuous aggregates (`percentile_cont()` vs `percentile_agg()`) for rapid time-series latency analysis.
-    *   **Redis:** Metrics Snapshot Cache polled periodically by the WebSocket handler.
-*   **Frontend:** Streamlit (real-time metrics dashboard) connecting via WebSockets.
+`Submitted` → `Queued` (Redis Streams priority lane or HeapPriorityQueue) → `Dispatched` (QuotaManager + WeightedFairQueue) → `Executing` (Semaphore-bounded provider SDK) → `Evaluating` (Prompt-injection-isolated LLM Judge + deterministic checks) → `Persisted` (`UNIQUE (job_id, model)` idempotent insert + TimescaleDB `latency_series`) → `Completed` (`done` | `completed_with_errors` | `failed`)
 
-## Setup Instructions
+---
 
-1.  **Start Infrastructure:**
-    Use Docker Compose to spin up the PostgreSQL and Redis containers. The API and dashboard will be run locally.
-    ```bash
-    docker compose up -d postgres redis
-    ```
+## Verified Free-Tier Model & Provider Support (2026-12-07)
 
-2.  **Configuration:**
-    Copy `.env.example` to `.env` and fill in your API keys and connection strings.
-    *(Note: The Postgres port is configured to 5433 to avoid conflicts with native PostgreSQL services on dev machines).*
-    ```bash
-    POSTGRES_DSN="postgresql://user:pass@localhost:5433/orchestrator"
-    REDIS_URL="redis://localhost:6379/0"
-    GROQ_API_KEY="..."
-    GEMINI_API_KEY="..."
-    OPENAI_API_KEY="..."
-    ```
+All 10 default-enabled models were verified against live provider APIs on `2026-12-07`:
 
-3.  **Run Migrations:**
-    Migrations apply automatically via `docker-entrypoint-initdb.d` (`001_initial.sql` + user-creation script) when the Postgres container starts. No manual script execution is required.
+| Provider | Model ID | Free Tier | Context | Role |
+|---|---|---|---|---|
+| **Groq** | `openai/gpt-oss-120b` | Yes (1,000 RPD / 8,000 TPM) | 128K | Inference + **Primary Judge** |
+| **Groq** | `openai/gpt-oss-20b` | Yes (1,000 RPD / 8,000 TPM) | 128K | Fast 20B reasoning |
+| **Groq** | `qwen/qwen3.8-27b` | Yes (1,000 RPD / 8,000 TPM) | 128K | Inference + **Fallback Judge #1** |
+| **Groq** | `allam-2-7b` | Yes (1,000 RPD / 8,000 TPM) | 4K | Lightweight 7B baseline |
+| **Google Gemini** | `gemini-3.5-flash-lite` | Yes (AI Studio Free Tier) | 1M | Inference + **Fallback Judge #2** |
+| **Google Gemini** | `gemini-3.8-flash` | Yes (AI Studio Free Tier) | 1M | Frontier Flash (transient 503s retried) |
+| **OpenRouter** | `google/gemma-4-26b-a4b-it:free` | Yes (20 RPM / 50 RPD shared) | 256K | Gemma 4 open-weight (`cost=0`) |
+| **OpenRouter** | `nvidia/nemotron-3.5-lightning:free` | Yes (20 RPM / 50 RPD shared) | 1M | NVIDIA Nemotron (`cost=0`) |
+| **OpenRouter** | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | Yes (20 RPM / 50 RPD shared) | 256K | Nemotron 3 Nano (`cost=0`) |
+| **OpenRouter** | `openrouter/free` | Yes (20 RPM / 50 RPD shared) | 200K | Zero-cost `:free` auto-router |
+| **OpenAI (BYOK)** | `gpt-4o` | **No** (Requires prepaid billing) | 128K | Disabled by default (`ENABLE_PAID_MODELS=false`) |
 
-4.  **Start Services:**
-    Run the API server and the background dispatcher:
-    ```bash
-    uvicorn api.main:app --reload --port 8000
-    ```
-    In a separate terminal, start the Streamlit dashboard:
-    ```bash
-    PYTHONPATH="." streamlit run dashboard/app.py
-    ```
-5.  **Submit a Benchmark Job:**
-    Submit a multi-model job to evaluate prompts across available providers:
-    ```bash
-    curl -X POST "http://localhost:8000/benchmark/run" \
-         -H "Content-Type: application/json" \
-         -d '{
-               "prompt": "Explain the difference between processes and threads.",
-               "models": ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"],
-               "priority": 1
-             }'
-    ```
+See [docs/API_COMPATIBILITY_REPORT.md](docs/API_COMPATIBILITY_REPORT.md) for full verification details.
 
-## Benchmark Results
+---
 
-The following metrics were collected during an N=50 burst-load stress test against live API endpoints, using a mix of single-model and multi-model jobs. 
+## Key Features
 
-### Latency
+- **LLM Playground (`/playground`):** Side-by-side multi-model execution, progressive polling, 5-dimension radar/bar charts, judge rationales, copy & JSON/CSV export.
+- **Batch Experiments (`/experiments`):** Run built-in datasets (`core-eval-7`, `coding-algorithms`, `math-and-logic`) or upload CSV/JSON datasets with validation and free-tier batch caps.
+- **Prompt A/B Testing (`/ab-testing`):** Compare baseline vs. candidate prompts across identical models with per-dimension score deltas.
+- **Leaderboard (`/leaderboard`):** Filterable by time window, category, and provider, with Quality vs. p50 Latency Pareto scatter plot.
+- **Live Monitor (`/monitor`):** Real-time WebSocket (`WS /ws/metrics`) queue depth, worker pool utilization, provider RPM/TPM/RPD quota status, DLQ count, and backend lifecycle event feed.
+- **Regression Alerts (`/alerts`):** Category-aware sliding-window detector (`REGRESSION_WINDOW`, `REGRESSION_THRESHOLD`).
+- **Searchable History (`/history`) & Settings (`/settings`):** Paginated history, dynamic model/provider status, Light/Dark theme, and isolated **Interactive Demo Mode** (no API keys required).
 
-*   `gemini-3.5-flash`: p50 = 1962ms, p99 = 2573ms
-*   `llama-3.3-70b-versatile`: p50 = 213ms, p99 = 1726ms
-*   `llama-3.1-8b-instant`: p50 = 2156ms, p99 = 2255ms
+---
 
-### Steady-State Throughput (Burst-Load Execution)
+## Reproducible Infrastructure Benchmark
 
-These numbers represent throughput under burst load (50 concurrent submissions), bounded by worker concurrency and provider API rate limits. They do not represent sustained maximum theoretical throughput.
+Executed via `python scripts/benchmark_infra.py` on `2026-12-07` (`macOS arm64`, `Python 3.11.18`, `10 CPUs`) using `DeterministicMockWorker` (`20ms` simulated provider latency, `N=100` priority-queued jobs per run; see [docs/BENCHMARK_RESULTS.json](docs/BENCHMARK_RESULTS.json)):
 
-*   **Aggregate Full-Mix:** 0.24 jobs/sec (43 jobs processed over 179.7s)
-*   **Groq-Only Subset:** 0.16 jobs/sec (28 jobs processed over 178.8s)
+| Concurrency | Wall Clock | Throughput | Queue Wait (p50) | End-to-End (p50) | End-to-End (p99) |
+|---|---|---|---|---|---|
+| 2 | 1.097 s | 91.16 jobs/sec | 0.44 ms | 571.87 ms | 1096.88 ms |
+| 5 | 0.4378 s | 228.41 jobs/sec | 1.41 ms | 242.64 ms | 438.00 ms |
+| 10 | 0.2229 s | 448.59 jobs/sec | 1.94 ms | 133.88 ms | 223.62 ms |
+| 20 | 0.1114 s | 897.98 jobs/sec | 2.44 ms | 66.66 ms | 112.29 ms |
 
-### Behavior Under Burst Load
+*Limitation: Infrastructure benchmark uses deterministic mock delays (`20ms`) in memory and does not reflect upstream LLM API latency or rate limits.*
 
-Under a burst of 50 concurrent job submissions, completion latency scaled linearly with queue position behind bounded worker concurrency (Pearson r = 0.96 for both Groq and Gemini pools). Front-of-queue jobs (first 9 Groq jobs dispatched) completed in a median of 21.5s; back-of-queue jobs (last 9 dispatched) took a median of 135.5s — a 6.3× increase attributable entirely to FIFO wait time, with zero retries across all 43 successful jobs. Single-model and multi-model jobs showed no significant duration difference when controlling for queue position, confirming that the variance is caused by bounded worker concurrency draining a burst-submitted backlog, not by provider-side latency variance or retry/backoff overhead.
+---
 
-### Provider Reliability & Quota Exhaustion
+## Quick Start (Docker Compose)
 
-During testing, the system encountered hard provider limits (specifically, the Gemini Free Tier limit of 20 requests per day, per model). The orchestrator handled the provider-side failure exactly as designed: the `429 Resource Exhausted` exceptions were intercepted by the worker loop, triggered the exponential backoff retry mechanism, and eventually routed the failing jobs to the Dead Letter Queue (DLQ) after max retries were exceeded. This resulted in zero data loss, zero application crashes, and allowed concurrent healthy jobs on other providers (Groq) to continue executing without interference.
+```bash
+cp .env.example .env
+# Optional for Live Mode: add GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
+# Demo Mode works in the UI without any API keys.
 
-## Known Limitations
+docker compose up --build
+```
 
-*   **LLM Judge Variance:** The LLM-as-a-judge scoring pipeline has inherent variance. Even with `temperature=0` and rigidly anchored grading rubrics, the scores are directional indicators, not a ground-truth oracle.
-*   **Concurrency vs. Cumulative Quotas:** Worker-pool semaphores throttle concurrent execution (e.g., max 5 in-flight requests), but they do not account for cumulative provider quota limits (like Gemini's 20 requests/day). A global rate limiter (e.g., token bucket over 24 hours) would be required to prevent exhaustion.
-*   **Single-Node Deployment:** The dispatcher is designed to run as a singleton background task within the FastAPI lifespan. It does not currently scale horizontally across multiple instances without risking duplicate job acquisition from the heap.
-*   **Error Sentinels in DB:** Jobs that exhaust their retries and land in the DLQ write `[Worker Failed] ...` strings directly into the `results.response` column. Anyone querying the database directly must filter these out (e.g., `WHERE left(response, 15) != '[Worker Failed]'`).
+- **Frontend:** `http://localhost:3000`
+- **FastAPI Docs (OpenAPI):** `http://localhost:8000/docs`
+- **Health Check:** `http://localhost:8000/health`
+
+### Local Development
+
+```bash
+# 1. Start Postgres (5433) + Redis (6380)
+docker compose up -d postgres redis
+
+# 2. Backend
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn api.main:app --reload --port 8000
+
+# 3. Frontend
+cd frontend && npm install && npm run dev
+```
+
+---
 
 ## Testing
 
-The project maintains full coverage of the critical path, spanning unit tests for the fair queue and async components, to end-to-end integration tests hitting live databases. 
+```bash
+# Unit tests (45 tests, mocked providers — zero API quota used)
+PYTHONPATH="." pytest tests/test_heap_queue.py tests/test_fair_queue.py tests/test_judge.py tests/test_regression.py tests/test_worker_pool.py tests/test_modelbench_core.py -v
 
-*   **36 tests passing.**
-*   Integration tests validating success, partial failure (DLQ), and retry flows can be found in [`tests/test_integration.py`](tests/test_integration.py).
+# Opt-in live integration tests (requires Postgres, Redis, GROQ_API_KEY)
+PYTHONPATH="." pytest tests/test_integration.py -v
+
+# Frontend checks
+cd frontend && npm run typecheck && npm run lint && npm run build
+```
+
+---
+
+## Security Considerations & Known Limitations
+
+- **API Protection:** Configurable `CORS_ORIGINS`, sliding-window IP rate limiting (`API_RATE_LIMIT_RPM`), sanitized `500` error responses, and optional `API_AUTH_TOKEN` Bearer protection on mutating endpoints.
+- **Prompt Injection Defense:** Judge prompts wrap untrusted inputs inside `<untrusted_prompt>` / `<untrusted_response>` tags with explicit delimiter escaping.
+- **Known Limitations:** LLM-as-a-judge scores remain heuristic estimates (subject to verbosity/self-preference bias); OpenRouter `:free` accounts share a 50 RPD upstream cap unless topped up; single-host Docker Compose is intended for local/portfolio deployment (public cloud hosting of full backend requires managed Postgres/Redis).
+
+---
+
+## Documentation
+
+- [docs/REPOSITORY_AUDIT.md](docs/REPOSITORY_AUDIT.md) — Original repository forensic audit
+- [docs/API_COMPATIBILITY_REPORT.md](docs/API_COMPATIBILITY_REPORT.md) — Live provider/model verification report
+- [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md) — Technical deep-dive & interview Q&A
+- [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) — 90–120s recruiter walkthrough script

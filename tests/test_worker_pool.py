@@ -115,9 +115,10 @@ class TestWorkerPool:
 
     @pytest.mark.asyncio
     async def test_openai_pool_submit(self):
-        """OpenAIWorker pool processes a job and returns metrics."""
+        """OpenAIWorker pool processes a job when allow_paid=True and returns metrics."""
         pool = WorkerPool(OpenAIWorker, "gpt-4o", concurrency=5)
         job = _make_job()
+        job["allow_paid"] = True
 
         mock_response = _make_mock_openai_response()
         mock_client = AsyncMock()
@@ -190,6 +191,7 @@ class TestWorkerPool:
         tasks = []
         for i in range(10):
             job = _make_job(i)
+            job["allow_paid"] = True
             pool = pools[i % 3]
             tasks.append(pool.submit(job))
 

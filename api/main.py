@@ -1,17 +1,33 @@
 """
-api/main.py — FastAPI application entrypoint.
+api/main.py — FastAPI application entrypoint for ModelBench.
 
-Provides the lifespan context manager, background tasks, WebSocket endpoint,
-and exception handlers.
+Includes:
+- dotenv loading at startup
+- Secure CORS configuration
+- Lightweight sliding-window API rate limiter & optional bearer auth guard
+- Sanitized error envelopes (no raw stack/secret leakage)
+- Lifespan startup/shutdown for Postgres, Redis, Dispatcher, and Metrics Snapshot Loop
+- Real-time WS /ws/metrics feed
 """
 
-import logging
 import asyncio
-import sys
-from dotenv import load_dotenv
-load_dotenv()
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import logging
+import os
+import time
+from typing import Optional
 
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 import structlog
+
+load_dotenv()
 
 structlog.configure(
     processors=[
@@ -26,198 +42,232 @@ structlog.configure(
     wrapper_class=structlog.stdlib.BoundLogger,
     cache_logger_on_first_use=True,
 )
+logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-logging.basicConfig(
-    format="%(message)s",
-    stream=sys.stdout,
-    level=logging.INFO,
-)
-
-logger = structlog.get_logger(__name__)
-from contextlib import asynccontextmanager
-
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
-from fastapi.exceptions import RequestValidationError
-from starlette.exceptions import HTTPException as StarletteHTTPException
-
-from api.routes import benchmark, metrics, health
-from db.postgres import create_pool, run_migrations
-from db.redis_client import get_client, set_metrics_snapshot, get_metrics_snapshot
-from scheduler.heap_queue import HeapPriorityQueue
-from scheduler.fair_queue import WeightedFairQueue
-from scheduler.dispatcher import Dispatcher
-from workers.pool import pool_registry
-
-
-# Global instances for lifespan
-heap_queue = HeapPriorityQueue()
-from workers.pool import pool_registry
-
+from api.routes import benchmark, demo, experiments, health, metrics, models
+from api.schemas import Alert, MetricsSnapshot, WinRateEntry
+from db import postgres, redis_client
 from evaluator.judge import LLMJudge
 from evaluator.regression import RegressionDetector
+from scheduler import redis_streams
+from scheduler.dispatcher import Dispatcher, get_recent_events
+from scheduler.fair_queue import WeightedFairQueue
+from scheduler.heap_queue import HeapPriorityQueue
+from scheduler.quota_manager import quota_manager
+from workers.pool import pool_registry
 
+logger = structlog.get_logger(__name__)
+
+heap_queue = HeapPriorityQueue()
 fair_queue = WeightedFairQueue(
-    model_weights={
-        model: pool.utilization()["capacity"]
-        for model, pool in pool_registry.items()
-    },
-    default_tokens=0
+    model_weights={model: pool.utilization()["capacity"] for model, pool in pool_registry.items()},
+    default_tokens=2,
 )
-dispatcher = None
+_judge = LLMJudge()
+_regression_detector = RegressionDetector()
+_refresh_s = int(os.getenv("DASHBOARD_REFRESH_S", "2"))
 
-# Shared instances — created once, passed to the dispatcher
-_judge = LLMJudge()  # uses default model (llama-3.1-8b-instant)
-_regression_detector = RegressionDetector(window=10, threshold=0.10)
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+_api_rpm_limit = int(os.getenv("API_RATE_LIMIT_RPM", "120"))
 
-async def metrics_snapshot_loop():
-    """Background task to take a snapshot of system metrics every 2 seconds."""
-    from db.postgres import get_latency_percentiles, get_win_rate, get_alerts
-    from api.schemas import MetricsSnapshot
-    from datetime import datetime, timezone
-    
+
+async def metrics_snapshot_loop(dispatcher_inst: Dispatcher) -> None:
     while True:
         try:
-            # Gather metrics
-            priorities = heap_queue.priorities_snapshot()
-            jobs_by_priority = {str(k): v for k, v in priorities.items()}
-            
-            utilization = {}
-            for m, pool in pool_registry.items():
-                util_data = pool.utilization()
-                utilization[m] = util_data.get("utilization_pct", 0)
+            stream_stats = await redis_streams.stream_depth_stats()
+            queue_depth = heap_queue.size() + stream_stats.get("total", 0)
+            jobs_by_priority = {str(k): v for k, v in heap_queue.priorities_snapshot().items()}
+            if stream_stats.get("high", 0):
+                jobs_by_priority["high(1-3)"] = stream_stats["high"]
+            if stream_stats.get("normal", 0):
+                jobs_by_priority["normal(4-7)"] = stream_stats["normal"]
+            if stream_stats.get("low", 0):
+                jobs_by_priority["low(8-10)"] = stream_stats["low"]
 
-            # Fetch latency
-            try:
-                latency_data = await get_latency_percentiles()
-                p50 = {m: v["p50_ms"] for m, v in latency_data.items() if v.get("p50_ms") is not None}
-                p99 = {m: v["p99_ms"] for m, v in latency_data.items() if v.get("p99_ms") is not None}
-            except Exception as e:
-                logger.error("error_fetching_latency", error=str(e))
-                p50, p99 = {}, {}
+            dlq_count = dispatcher_inst.dlq.size()
+            worker_util = {m: p.utilization()["active"] for m, p in pool_registry.items()}
 
-            # Fetch leaderboard
-            try:
-                leaderboard = await get_win_rate()
-            except Exception as e:
-                logger.error("error_fetching_win_rate", error=str(e))
-                leaderboard = []
+            lat_data = await postgres.get_latency_percentiles(window="1h")
+            lat_p50 = {m: d["p50_ms"] for m, d in lat_data.items() if d.get("p50_ms") is not None}
+            lat_p99 = {m: d["p99_ms"] for m, d in lat_data.items() if d.get("p99_ms") is not None}
 
-            # Fetch alerts
-            try:
-                alerts_raw = await get_alerts()
-                alerts = []
-                for a in alerts_raw:
-                    if "delta_pct" not in a:
-                        window_avg = a.get("window_avg", 0)
-                        a["delta_pct"] = (float(a["delta"]) / float(window_avg) * 100.0) if window_avg else 0.0
-                    a["alert_id"] = str(a["alert_id"])
-                    alerts.append(a)
-            except Exception as e:
-                logger.error("error_fetching_alerts", error=str(e))
-                alerts = []
+            raw_lb = await postgres.get_win_rate(window="24h", min_jobs=1)
+            leaderboard = [WinRateEntry(**x) for x in raw_lb]
 
-            snapshot_model = MetricsSnapshot(
+            raw_alerts = await postgres.get_alerts(limit=5)
+            recent_alerts = []
+            for a in raw_alerts:
+                w_avg = float(a["window_avg"])
+                delta = float(a["delta"])
+                recent_alerts.append(
+                    Alert(
+                        alert_id=str(a["alert_id"]),
+                        model=a["model"],
+                        category=a.get("category") or "general",
+                        metric=a["metric"],
+                        window_avg=w_avg,
+                        current_val=float(a["current_val"]),
+                        delta=delta,
+                        delta_pct=round((delta / w_avg * 100), 2) if w_avg > 0 else 0.0,
+                        severity=a.get("severity") or "warning",
+                        job_id=str(a["job_id"]) if a.get("job_id") else None,
+                        fired_at=a["fired_at"],
+                    )
+                )
+
+            snapshot = MetricsSnapshot(
                 ts=datetime.now(timezone.utc),
-                queue_depth=heap_queue.size(),
+                queue_depth=queue_depth,
+                worker_utilization=worker_util,
                 jobs_by_priority=jobs_by_priority,
-                dead_letter_count=dispatcher.dead_letter_queue.count() if dispatcher else 0,
-                worker_utilization=utilization,
-                latency_p50=p50,
-                latency_p99=p99,
-                recent_alerts=alerts,
-                leaderboard=leaderboard
+                dead_letter_count=dlq_count,
+                latency_p50=lat_p50,
+                latency_p99=lat_p99,
+                recent_alerts=recent_alerts,
+                leaderboard=leaderboard,
+                quota_status=quota_manager.status_snapshot(),
+                recent_events=await get_recent_events(limit=25),
             )
-            
-            await set_metrics_snapshot(snapshot_model.model_dump(mode="json"))
-        except Exception as e:
-            logger.error("error_in_metrics_snapshot_loop", error=str(e))
-            
-        await asyncio.sleep(2)
+            await redis_client.set_metrics_snapshot(snapshot.model_dump(mode="json"))
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error("error_in_metrics_snapshot_loop", error=str(exc))
+
+        await asyncio.sleep(_refresh_s)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global dispatcher
-    
-    # 1. DB & Redis Setup
-    await run_migrations()
-    await create_pool()
-    await get_client()
-    
-    # 2. Attach global state
-    app.state.heap_queue = heap_queue
+    await postgres.create_pool()
+    await postgres.run_migrations()
+    try:
+        await redis_client.get_client()
+    except Exception as exc:
+        logger.warning("redis_startup_warning", error=str(exc))
+
     dispatcher = Dispatcher(
-        heap_queue, fair_queue,
+        heap_queue=heap_queue,
+        fair_queue=fair_queue,
         judge=_judge,
         regression_detector=_regression_detector,
     )
+    app.state.heap_queue = heap_queue
+    app.state.fair_queue = fair_queue
     app.state.dispatcher = dispatcher
-    
-    # 3. Start background tasks
-    dispatch_task = dispatcher.start()
-    metrics_task = asyncio.create_task(metrics_snapshot_loop())
-    
-    yield
-    
-    # 4. Graceful shutdown
-    logger.info("Initiating graceful shutdown...")
-    if dispatcher is not None:
-        await dispatcher.stop(timeout=15.0)
 
-    metrics_task.cancel()
+    embedded_worker = os.getenv("ENABLE_EMBEDDED_WORKER", "true").lower() == "true"
+    if embedded_worker:
+        await dispatcher.start()
+
+    snapshot_task = asyncio.create_task(metrics_snapshot_loop(dispatcher))
+    yield
+
+    snapshot_task.cancel()
     try:
-        await metrics_task
+        await snapshot_task
     except asyncio.CancelledError:
         pass
 
-    from db.postgres import close_pool
-    from db.redis_client import close_client
-    
-    await close_pool()
-    await close_client()
-    logger.info("Graceful shutdown complete.")
+    if embedded_worker:
+        await dispatcher.stop(timeout=15.0)
+    await postgres.close_pool()
+    await redis_client.close_client()
 
 
-app = FastAPI(title="Distributed LLM Benchmark Orchestrator", lifespan=lifespan)
+app = FastAPI(
+    title="ModelBench — LLM Evaluation & Observability Platform",
+    description="Distributed LLM benchmarking, LLM-as-a-judge scoring, regression monitoring, and live worker observability.",
+    version="2.0.0",
+    lifespan=lifespan,
+)
 
-# Mount Routers
+cors_origins = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+@app.middleware("http")
+async def security_and_rate_limit_middleware(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
+    origin = request.headers.get("origin", "")
+    cors_headers = (
+        {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true"}
+        if origin in cors_origins
+        else {}
+    )
+
+    # Optional Bearer Auth when API_AUTH_TOKEN is configured for mutating live endpoints
+    auth_token = os.getenv("API_AUTH_TOKEN", "").strip()
+    if auth_token and request.method in ("POST", "DELETE"):
+        if request.url.path.startswith("/benchmark") or request.url.path.startswith("/experiments"):
+            header = request.headers.get("Authorization", "")
+            if header != f"Bearer {auth_token}":
+                return JSONResponse(
+                    status_code=401,
+                    headers=cors_headers,
+                    content={"error": "Unauthorized", "message": "Valid Bearer token required.", "status_code": 401},
+                )
+
+    # Sliding-window API rate limit per client IP (higher allowance for read/poll GETs)
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    bucket_key = f"{client_ip}:{ 'write' if request.method in ('POST', 'DELETE') else 'read' }"
+    limit = _api_rpm_limit if request.method in ("POST", "DELETE") else max(_api_rpm_limit * 5, 600)
+    q = _rate_buckets[bucket_key]
+    while q and q[0] < now - 60.0:
+        q.popleft()
+    if len(q) >= limit:
+        return JSONResponse(
+            status_code=429,
+            headers=cors_headers,
+            content={"error": "TooManyRequests", "message": "API rate limit exceeded.", "status_code": 429},
+        )
+    q.append(now)
+    return await call_next(request)
+
+
 app.include_router(benchmark.router, prefix="/benchmark", tags=["benchmark"])
+app.include_router(experiments.router, prefix="/experiments", tags=["experiments"])
+app.include_router(models.router, tags=["registry"])
+app.include_router(demo.router, prefix="/demo", tags=["demo"])
 app.include_router(metrics.router, tags=["metrics"])
 app.include_router(health.router, tags=["health"])
 
-# Global exception handlers for API_SPEC.md error envelope format
+
 @app.exception_handler(StarletteHTTPException)
-async def http_exception_handler(request, exc):
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     return JSONResponse(
         status_code=exc.status_code,
-        content={
-            "error": exc.__class__.__name__,
-            "message": str(exc.detail),
-            "status_code": exc.status_code
-        }
+        content={"error": "HTTPException", "message": str(exc.detail), "status_code": exc.status_code},
     )
+
 
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request, exc):
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
     return JSONResponse(
         status_code=422,
-        content={
-            "error": "RequestValidationError",
-            "message": str(exc.errors()),
-            "status_code": 422
-        }
+        content={"error": "ValidationError", "message": "Invalid request payload.", "status_code": 422},
     )
 
+
 @app.exception_handler(Exception)
-async def general_exception_handler(request, exc):
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error("unhandled_api_error", path=str(request.url.path), error=str(exc))
     return JSONResponse(
         status_code=500,
-        content={
-            "error": exc.__class__.__name__,
-            "message": str(exc),
-            "status_code": 500
-        }
+        content={"error": "InternalServerError", "message": "An unexpected internal error occurred.", "status_code": 500},
     )
 
 
@@ -226,15 +276,11 @@ async def websocket_metrics(websocket: WebSocket):
     await websocket.accept()
     try:
         while True:
-            snapshot = await get_metrics_snapshot()
-            if snapshot:
+            snapshot = await redis_client.get_metrics_snapshot()
+            if snapshot is not None:
                 await websocket.send_json(snapshot)
-            await asyncio.sleep(2)
+            await asyncio.sleep(_refresh_s)
     except WebSocketDisconnect:
-        logger.info("WebSocket disconnected gracefully.")
-    except Exception as e:
-        logger.error(f"WebSocket error: {e}")
-        try:
-            await websocket.close()
-        except:
-            pass
+        pass
+    except Exception:
+        pass

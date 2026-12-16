@@ -37,6 +37,13 @@ ENV/
 htmlcov/
 .pytest_cache
 
+# Node / Next.js
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/tsconfig.tsbuildinfo
+.DS_Store
+
 # IDE & Editors
 .vscode/
 .idea/
@@ -52,3 +59,28 @@ failure_job.json
 final_report.json
 success_job.json
 check_db.py
+
+# Local-only engineering notes, review material, and internal documentation
+ENGINEERING_HANDBOOK.md
+ENGINEERING_LOGBOOK.md
+RESEARCH_LOGBOOK.md
+RESEARCH_PAPERS_AND_ARTICLES.md
+AI_AGENT_WORKFLOW.md
+AI_AGENT_INSTRUCTIONS.md
+docs/
+
+# Local AI coding-agent configuration and generated artifacts
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+.agent/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.aider*
+.github/agents/
+.github/instructions/
+.github/prompts/
+.github/copilot-instructions.md

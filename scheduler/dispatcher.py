@@ -1,91 +1,126 @@
 """
-scheduler/dispatcher.py — Dispatcher: pulls from HeapPriorityQueue,
-routes jobs to worker pools through WeightedFairQueue.
+scheduler/dispatcher.py — Central Dispatcher for ModelBench.
 
-Runs as a single asyncio.Task (not a thread). Uses await asyncio.sleep()
-in the dispatch loop to avoid blocking the event loop.
-
-On WorkerError: increments job retry_count, re-pushes with backoff delay
-if under MAX_RETRIES, else pushes to DeadLetterQueue.
-
-After a successful worker call the dispatcher persists the result, records
-latency in TimescaleDB, invokes the LLM judge for rubric scoring, persists
-the score, runs regression detection, and finally checks whether all models
-for the job have completed to flip the job status to 'done'.
+Supports both in-process HeapPriorityQueue and durable Redis Streams.
+Coordinates quota checking, weighted fair queuing, semaphore-bounded
+worker execution, LLM-as-a-judge evaluation, regression alerting,
+live lifecycle event emission, and DLQ handling.
 """
 
 import asyncio
-import structlog
+from collections import deque
+import copy
+from datetime import datetime, timezone
+import json
 import os
 import time
-import uuid as _uuid
 from typing import Any, Optional
+import uuid
 
-from scheduler.heap_queue import HeapPriorityQueue
+import structlog
+
+from db import postgres, redis_client, timescale
+from evaluator.judge import LLMJudge
+from evaluator.regression import RegressionDetector
+from scheduler import redis_streams
 from scheduler.fair_queue import WeightedFairQueue
-from scheduler.retry import ExponentialBackoff, DeadLetterQueue
+from scheduler.heap_queue import HeapPriorityQueue
+from scheduler.quota_manager import quota_manager
+from scheduler.retry import DeadLetterQueue, ExponentialBackoff
 from workers.base_worker import WorkerError
+from workers.metrics import JobMetrics
+from workers.pool import pool_registry
+from workers.registry import get_model
 
 logger = structlog.get_logger(__name__)
 
+EVENTS_REDIS_KEY = "orchestrator:events"
+_local_events: deque[dict[str, Any]] = deque(maxlen=100)
+
+
+async def emit_lifecycle_event(
+    stage: str,
+    job_id: str,
+    model: Optional[str] = None,
+    detail: str = "",
+) -> None:
+    """Record a real backend job lifecycle event for the Live Monitor feed."""
+    evt = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "stage": stage,
+        "job_id": job_id,
+        "model": model,
+        "detail": detail[:200],
+    }
+    _local_events.appendleft(evt)
+    try:
+        client = await redis_client.get_client()
+        await client.lpush(EVENTS_REDIS_KEY, json.dumps(evt))
+        await client.ltrim(EVENTS_REDIS_KEY, 0, 99)
+    except Exception:
+        pass
+
+
+async def get_recent_events(limit: int = 30) -> list[dict[str, Any]]:
+    try:
+        client = await redis_client.get_client()
+        raw = await client.lrange(EVENTS_REDIS_KEY, 0, limit - 1)
+        if raw:
+            return [json.loads(x) for x in raw]
+    except Exception:
+        pass
+    return list(_local_events)[:limit]
+
 
 class Dispatcher:
-    """
-    Central job dispatcher that connects the priority queue to worker pools.
-
-    Lifecycle:
-        1. Created with references to the heap queue, fair queue, and DLQ.
-        2. start() launches the dispatch loop as an asyncio.Task.
-        3. The loop pops jobs from the heap, checks fair-queue tokens,
-           and dispatches to the correct worker pool.
-        4. stop() cancels the task and waits for clean shutdown.
-    """
+    """Pulls jobs from HeapPriorityQueue or Redis Streams and dispatches per-model tasks."""
 
     def __init__(
         self,
         heap_queue: HeapPriorityQueue,
         fair_queue: WeightedFairQueue,
-        dead_letter_queue: Optional[DeadLetterQueue] = None,
+        judge: Optional[LLMJudge] = None,
+        regression_detector: Optional[RegressionDetector] = None,
         backoff: Optional[ExponentialBackoff] = None,
-        refill_interval_s: float = 1.0,
-        judge: Optional[Any] = None,
-        regression_detector: Optional[Any] = None,
+        dlq: Optional[DeadLetterQueue] = None,
     ) -> None:
         self._heap = heap_queue
         self._fair = fair_queue
-        self._dlq = dead_letter_queue or DeadLetterQueue()
+        self._judge = judge or LLMJudge()
+        self._regression = regression_detector or RegressionDetector()
         self._backoff = backoff or ExponentialBackoff()
-        self._refill_interval_s = refill_interval_s
-        self._judge = judge
-        self._regression = regression_detector
+        self._dlq = dlq or DeadLetterQueue()
 
-        self._task: Optional[asyncio.Task] = None
         self._running = False
-        self._last_refill = 0.0
+        self._task: Optional[asyncio.Task] = None
+        self._in_flight: set[asyncio.Task] = set()
+        self._last_refill: float = time.monotonic()
+        self._last_reclaim: float = time.monotonic()
+        self._reclaim_interval_s: float = float(os.getenv("RECLAIM_INTERVAL_S", "15.0"))
+        self._consumer = redis_streams.default_consumer_name()
+        self._backend = os.getenv("JOB_QUEUE_BACKEND", "redis_streams").strip().lower()
+        self._crash_hook = None  # Optional async/sync hook(stage, job_id, model) for crash testing
 
     @property
-    def dead_letter_queue(self) -> DeadLetterQueue:
-        """Expose the DLQ for metrics/observability."""
+    def dlq(self) -> DeadLetterQueue:
         return self._dlq
 
-    def start(self) -> asyncio.Task:
-        """
-        Start the dispatch loop as a background asyncio.Task.
-
-        Returns the task handle for lifecycle management.
-        """
+    async def start(self) -> None:
+        if self._running:
+            return
+        if self._backend == "redis_streams":
+            try:
+                await redis_streams.ensure_groups()
+            except Exception as exc:
+                logger.warning("redis_streams_unavailable_falling_back_to_heap", error=str(exc))
+                self._backend = "memory"
         self._running = True
         self._task = asyncio.create_task(self._dispatch_loop())
-        logger.info("dispatcher_started")
-        return self._task
+        logger.info("dispatcher_started", backend=self._backend, consumer=self._consumer)
 
-    async def stop(self, timeout: float = 30.0) -> None:
-        """
-        Stop the dispatcher gracefully.
-
-        Cancels the dispatch task and waits up to `timeout` seconds
-        for it to finish.
-        """
+    async def stop(self, timeout: float = 15.0) -> None:
+        if not self._running:
+            return
         self._running = False
         if self._task is not None:
             self._task.cancel()
@@ -94,369 +129,398 @@ class Dispatcher:
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
             self._task = None
-        logger.info("dispatcher_stopped")
+
+        if self._in_flight:
+            done, pending = await asyncio.wait(self._in_flight, timeout=timeout)
+            for t in pending:
+                t.cancel()
+
+    def _maybe_crash(self, stage: str, job_id: str, model: str = "") -> None:
+        if self._crash_hook is not None:
+            self._crash_hook(stage, job_id, model)
+
+    async def _requeue(self, job: dict[str, Any]) -> None:
+        if self._backend == "redis_streams":
+            await redis_streams.enqueue_job(job)
+            return
+        self._heap.push(job, job.get("priority", 5))
 
     async def _dispatch_loop(self) -> None:
-        """
-        Main dispatch loop. Runs until stop() is called.
-
-        Uses a non-blocking polling approach: tries to pop from the heap
-        with a short timeout, then sleeps briefly to yield back to the
-        event loop.
-        """
         loop = asyncio.get_running_loop()
-
         while self._running:
             try:
-                # Periodically refill fair-queue tokens
-                now = time.time()
-                if now - self._last_refill >= self._refill_interval_s:
+                now = time.monotonic()
+                if now - self._last_refill >= 1.0:
                     self._fair.refill()
                     self._last_refill = now
 
-                # Try to pop a job (non-blocking from async context)
-                try:
-                    job = await loop.run_in_executor(
-                        None, lambda: self._heap.pop(timeout=0.05)
+                if self._backend == "redis_streams":
+                    if now - self._last_reclaim >= self._reclaim_interval_s:
+                        self._last_reclaim = now
+                        stale = await redis_streams.reclaim_stale_jobs(self._consumer)
+                        for stream, msg_id, stale_job in stale:
+                            task = asyncio.create_task(
+                                self._process_stream_unit(stream, msg_id, stale_job)
+                            )
+                            self._in_flight.add(task)
+                            task.add_done_callback(self._in_flight.discard)
+
+                    item = await redis_streams.read_next_job(self._consumer, block_ms=100)
+                    if item is None:
+                        await asyncio.sleep(0.05)
+                        continue
+                    stream, msg_id, job = item
+                    task = asyncio.create_task(
+                        self._process_stream_unit(stream, msg_id, job)
                     )
-                except IndexError:
-                    # Queue empty — sleep and retry
-                    await asyncio.sleep(0.01)
-                    continue
+                    self._in_flight.add(task)
+                    task.add_done_callback(self._in_flight.discard)
+                else:
+                    try:
+                        job = await loop.run_in_executor(
+                            None, lambda: self._heap.pop(timeout=0.05)
+                        )
+                    except IndexError:
+                        await asyncio.sleep(0.05)
+                        continue
+                    await self._launch_job(job)
 
-                logger.info("popped_job_from_heap", job_id=job.get("job_id"))
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.error("unexpected_error_in_dispatch_loop", error=str(exc))
+                await asyncio.sleep(0.2)
 
-                # Dispatch the job to each model it targets
-                models = job.get("models", [])
-                logger.info("job_targets_models", job_id=job.get("job_id"), models=models)
-                for model in models:
-                    logger.info("calling_dispatch_single", job_id=job.get("job_id"), model=model)
-                    await self._dispatch_single(job, model)
-            except Exception as e:
-                logger.error("dispatcher_loop_crashed", error=str(e), exc_info=True)
-                if 'job' in locals() and job is not None:
-                    crash_count = job.get("loop_crash_count", 0) + 1
-                    job["loop_crash_count"] = crash_count
-                    if crash_count >= 3:
-                        logger.error("job_max_loop_crashes", job_id=job.get("job_id"), crash_count=crash_count)
-                        # We push directly to DLQ without going through _handle_worker_error
-                        # since this is a system-level dispatch loop crash, not a worker failure.
-                        # Note: This means it might not mark the job as 'completed_with_errors' 
-                        # but protects the system from poison pills.
-                        await self._dlq.push(job)
-                    else:
-                        # Re-queue the job so it isn't silently dropped
-                        priority = job.get("priority", 5)
-                        self._heap.push(job, priority)
-                        logger.warning("requeued_after_crash", job_id=job.get("job_id"), crash_count=crash_count)
-                await asyncio.sleep(1)
-
-    async def _dispatch_single(self, job: dict, model: str) -> None:
-        """
-        Dispatch a single job to a specific model's worker pool.
-
-        On success: persist result → record latency → judge score →
-        persist score → regression check → check job completion.
-
-        On failure: retry with backoff or send to DLQ.
-        """
-        logger.info("inside_dispatch_single", job_id=job.get("job_id"), model=model)
-        
-        # Import pool_registry at call time to avoid import-time crashes.
-        try:
-            from workers.pool import pool_registry
-        except ImportError:
-            logger.warning(
-                "pool_registry_not_available_requeuing",
-                job_id=job.get("job_id", "?"), model=model,
-            )
-            import copy
-            retry_job = copy.deepcopy(job)
-            retry_job["models"] = [model]
-            self._heap.push(retry_job, retry_job.get("priority", 5))
-            return
-
-        # Check if this model has a registered worker pool
-        if model not in pool_registry:
-            logger.error(
-                "no_worker_pool_registered_failing",
-                model=model, job_id=job.get("job_id", "?"),
-            )
-            await self._handle_worker_error(
-                job, model, WorkerError(f"Model '{model}' is not registered", model=model)
-            )
-            return
-
-        # Check fair-queue tokens
-        if not self._fair.can_dispatch(model):
-            import copy
-            retry_job = copy.deepcopy(job)
-            retry_job["models"] = [model]
-            priority = retry_job.get("priority", 5)
-            self._heap.push(retry_job, priority)
-            logger.debug(
-                "fair_queue_throttled_requeued",
-                model=model, job_id=job.get("job_id", "?"),
-            )
-            return
-
-        import uuid as _uuid
-        job_id_str = job.get("job_id", "")
-        if job_id_str:
-            try:
-                job_uuid = _uuid.UUID(job_id_str)
-                from db.postgres import get_pool
-                db_pool = await get_pool()
-                exists = await db_pool.fetchval(
-                    "SELECT 1 FROM results WHERE job_id = $1 AND model = $2",
-                    job_uuid, model
-                )
-                if exists:
-                    logger.warning("guard_result_exists_skipping", job_id=str(job_uuid), model=model)
-                    return
-            except Exception as e:
-                logger.error("guard_check_failed", job_id=str(job_uuid), model=model, error=str(e))
-
-        # Consume a token
-        self._fair.consume(model)
-
-        # Submit to worker pool
-        try:
-            response_text, metrics = await pool_registry[model].submit(job)
-            logger.info(
-                "dispatched_job",
-                job_id=job.get("job_id", "?"), model=model, latency_ms=metrics.latency_ms or 0,
-            )
-        except WorkerError as e:
-            await self._handle_worker_error(job, model, e)
-            return
-        except Exception as e:
-            logger.error(
-                "unexpected_dispatch_error",
-                job_id=job.get("job_id", "?"), model=model, error=str(e),
-            )
-            await self._handle_worker_error(
-                job, model, WorkerError(str(e), model=model)
-            )
-            return
-
-        # --- Result persistence pipeline ---
-        await self._persist_and_score(job, model, response_text, metrics)
-
-    async def _persist_and_score(
-        self, job: dict, model: str, response_text: str, metrics: Any,
+    async def _process_stream_unit(
+        self,
+        stream: str,
+        msg_id: str,
+        job: dict[str, Any],
     ) -> None:
         """
-        Persist the worker result, invoke the judge, persist the score,
-        run regression detection, and check whether the job is fully done.
-
-        Each step is wrapped individually so that a failure in scoring
-        doesn't lose the already-persisted raw result.
+        Execute a claimed Redis Streams message and XACK *only after*
+        PostgreSQL persistence (or explicit re-enqueue) completes.
         """
-        from db.postgres import (
-            insert_result, insert_score, insert_alert,
-            update_job_status, get_pool,
-        )
-        from db.timescale import insert_latency
-
-        job_id_str = job.get("job_id", "")
-        try:
-            job_uuid = _uuid.UUID(job_id_str)
-        except (ValueError, AttributeError):
-            logger.error("invalid_job_id", job_id=job_id_str)
+        job_id_str = str(job.get("job_id", ""))
+        models = job.get("models", [])
+        if not models:
+            await redis_streams.ack_job(stream, msg_id)
             return
 
-        # 1. Mark job as running (idempotent — already running is fine)
-        try:
-            await update_job_status(job_uuid, "running")
-        except Exception as e:
-            logger.error("failed_to_update_job_status", error=str(e))
+        self._maybe_crash("after_claim", job_id_str, models[0])
 
-        # 2. Persist the raw result
-        result_id = _uuid.uuid4()
         try:
-            await insert_result(
+            db_job = await postgres.get_job(uuid.UUID(job_id_str))
+            if db_job and db_job.get("status") == "cancelled":
+                await redis_streams.ack_job(stream, msg_id)
+                return
+        except Exception:
+            pass
+
+        await emit_lifecycle_event("Dispatched", job_id_str, detail=f"{len(models)} model(s)")
+
+        try:
+            if len(models) == 1:
+                await self._dispatch_single(job, models[0])
+            else:
+                await asyncio.gather(*[self._dispatch_single(job, m) for m in models])
+        except Exception as exc:
+            logger.error(
+                "stream_unit_unacked_after_failure",
+                stream=stream,
+                msg_id=msg_id,
+                job_id=job_id_str,
+                error=str(exc),
+            )
+            return
+
+        self._maybe_crash("after_db_before_ack", job_id_str, models[0])
+        await redis_streams.ack_if_owner(stream, msg_id, self._consumer)
+
+    async def _launch_job(self, job: dict[str, Any]) -> None:
+        job_id_str = str(job.get("job_id", ""))
+        models = job.get("models", [])
+        if not models:
+            return
+
+        # Skip cancelled jobs
+        try:
+            db_job = await postgres.get_job(uuid.UUID(job_id_str))
+            if db_job and db_job.get("status") == "cancelled":
+                return
+        except Exception:
+            pass
+
+        await emit_lifecycle_event("Dispatched", job_id_str, detail=f"{len(models)} model(s)")
+
+        for model in models:
+            task = asyncio.create_task(self._dispatch_single(job, model))
+            self._in_flight.add(task)
+            task.add_done_callback(self._in_flight.discard)
+
+    async def _dispatch_single(self, job: dict[str, Any], model: str) -> None:
+        job_id_str = str(job.get("job_id", ""))
+        job_uuid = uuid.UUID(job_id_str)
+        expected_models = job.get("original_models") or job.get("models", [model])
+
+        # 1. Quota & fair-queue check
+        q_ok, q_reason = quota_manager.can_dispatch(model)
+        if not q_ok:
+            if q_reason and q_reason.startswith("daily_quota_exhausted"):
+                await self._handle_terminal_failure(
+                    job, model, expected_models,
+                    WorkerError(q_reason, model=model, job_id=job_id_str, is_retryable=False, error_kind="quota_exhausted"),
+                )
+                return
+            await asyncio.sleep(0.5)
+            requeue_job = copy.deepcopy(job)
+            requeue_job["models"] = [model]
+            requeue_job["original_models"] = expected_models
+            await self._requeue(requeue_job)
+            return
+
+        if not self._fair.can_dispatch(model):
+            await asyncio.sleep(0.25)
+            requeue_job = copy.deepcopy(job)
+            requeue_job["models"] = [model]
+            requeue_job["original_models"] = expected_models
+            await self._requeue(requeue_job)
+            return
+
+        # 2. Idempotency guard (let DB failures propagate so stream message stays pending)
+        pool_pg = await postgres.get_pool()
+        existing = await pool_pg.fetchrow(
+            "SELECT 1 FROM results WHERE job_id = $1 AND model = $2",
+            job_uuid,
+            model,
+        )
+        if existing is not None:
+            await self._check_job_completion(job_uuid, expected_models, job.get("experiment_id"))
+            return
+
+        if model not in pool_registry:
+            await self._handle_terminal_failure(
+                job, model, expected_models,
+                WorkerError(f"Model '{model}' is not registered.", model=model, job_id=job_id_str, is_retryable=False, status_code=404, error_kind="invalid_model"),
+            )
+            return
+
+        self._fair.consume(model)
+        quota_manager.record_dispatch(model)
+        worker_pool = pool_registry[model]
+
+        try:
+            await postgres.update_job_status(job_uuid, "running")
+            await emit_lifecycle_event("Executing", job_id_str, model=model, detail="Calling provider API")
+            await redis_streams.increment_provider_attempt(job_id_str, model)
+            response_text, metrics = await worker_pool.submit(job)
+            await redis_streams.increment_provider_response_returned(job_id_str, model)
+            self._maybe_crash("after_provider_before_db", job_id_str, model)
+            quota_manager.record_usage(model, metrics.tokens_used)
+
+            await self._persist_and_score(
+                job=job,
+                model=model,
+                response_text=response_text,
+                metrics=metrics,
+                expected_models=expected_models,
+            )
+        except WorkerError as exc:
+            await self._handle_worker_failure(job, model, exc, expected_models)
+        except Exception as exc:
+            if getattr(exc, "_is_persistence_error", False):
+                raise
+            w_err = WorkerError(str(exc), model=model, job_id=job_id_str, is_retryable=True)
+            await self._handle_worker_failure(job, model, w_err, expected_models)
+
+    async def _persist_and_score(
+        self,
+        job: dict[str, Any],
+        model: str,
+        response_text: str,
+        metrics: JobMetrics,
+        expected_models: list[str],
+    ) -> None:
+        job_id_str = str(job.get("job_id", ""))
+        job_uuid = uuid.UUID(job_id_str)
+        result_id = uuid.uuid4()
+        spec = get_model(model)
+        provider = spec.provider if spec else "unknown"
+        category = job.get("category") or "general"
+
+        await emit_lifecycle_event("Evaluating", job_id_str, model=model, detail="Running LLM-as-a-judge")
+        try:
+            rubric_score = await self._judge.score(
+                prompt=job.get("prompt", ""),
+                response=response_text,
+                rubric=job.get("rubric"),
+                reference_answer=job.get("reference_answer"),
+                deterministic_check=job.get("deterministic_check"),
+            )
+        except Exception as exc:
+            logger.error("failed_to_score", job_id=job_id_str, model=model, error=str(exc))
+            rubric_score = None
+
+        try:
+            tx_res = await postgres.persist_result_and_score_tx(
                 result_id=result_id,
                 job_id=job_uuid,
                 model=model,
                 response=response_text,
                 latency_ms=metrics.latency_ms,
                 tokens_used=metrics.tokens_used,
-                retry_count=metrics.retry_count if hasattr(metrics, "retry_count") else 0,
+                retry_count=job.get("retry_count", 0),
+                provider=provider,
+                served_model=metrics.served_model,
+                score_id=uuid.uuid4() if rubric_score is not None else None,
+                accuracy=rubric_score.accuracy if rubric_score else None,
+                relevance=rubric_score.relevance if rubric_score else None,
+                coherence=rubric_score.coherence if rubric_score else None,
+                safety=rubric_score.safety if rubric_score else None,
+                conciseness=rubric_score.conciseness if rubric_score else None,
+                rationale=rubric_score.rationale if rubric_score else None,
+                judge_model=rubric_score.judge_model if rubric_score else None,
+                deterministic_passed=rubric_score.deterministic_passed if rubric_score else None,
             )
-            logger.info(
-                "persisted_result",
-                result_id=str(result_id), job_id=job_id_str, model=model,
-            )
-        except Exception as e:
-            logger.error("failed_to_persist_result", job_id=job_id_str, model=model, error=str(e))
-            return  # Cannot proceed without a result row
+            if not tx_res.get("inserted", False):
+                logger.info("fenced_duplicate_write", job_id=job_id_str, model=model)
+            await emit_lifecycle_event("Persisted", job_id_str, model=model, detail=f"{metrics.latency_ms}ms")
+        except Exception as exc:
+            logger.error("failed_to_persist_tx", job_id=job_id_str, model=model, error=str(exc))
+            setattr(exc, "_is_persistence_error", True)
+            raise
 
-        # 3. Record latency in TimescaleDB hypertable
-        try:
-            if metrics.latency_ms is not None:
-                await insert_latency(
-                    job_id=job_uuid,
-                    model=model,
-                    latency_ms=metrics.latency_ms,
-                )
-        except Exception as e:
-            logger.warning("failed_to_insert_latency", job_id=job_id_str, model=model, error=str(e))
-
-        # 4. Invoke the LLM judge for rubric scoring
-        rubric_score = None
-        if self._judge is not None:
+        if metrics.latency_ms is not None:
             try:
-                prompt = job.get("prompt", "")
-                rubric_score = await self._judge.score(prompt, response_text)
-                logger.info(
-                    "judge_scored",
-                    job_id=job_id_str, model=model,
-                    total=rubric_score.total if rubric_score else None,
-                )
-            except Exception as e:
-                logger.error("judge_scoring_failed", job_id=job_id_str, model=model, error=str(e))
+                await timescale.insert_latency(job_uuid, model, metrics.latency_ms)
+            except Exception as exc:
+                logger.warning("failed_to_insert_latency", job_id=job_id_str, model=model, error=str(exc))
 
-        # 5. Persist the score
-        score_id = _uuid.uuid4()
-        if rubric_score is not None:
+        if rubric_score is not None and rubric_score.total is not None:
             try:
-                await insert_score(
-                    score_id=score_id,
-                    result_id=result_id,
-                    model=model,
-                    accuracy=rubric_score.accuracy,
-                    relevance=rubric_score.relevance,
-                    coherence=rubric_score.coherence,
-                    safety=rubric_score.safety,
-                    conciseness=rubric_score.conciseness,
-                )
-                logger.info("persisted_score", score_id=str(score_id), result_id=str(result_id))
-            except Exception as e:
-                logger.error("failed_to_persist_score", result_id=str(result_id), error=str(e))
-
-        # 6. Regression detection
-        if self._regression is not None and rubric_score is not None:
-            try:
-                self._regression.update(model, rubric_score.total)
-                alert = self._regression.check(model, rubric_score.total)
-                if alert:
-                    await insert_alert(
-                        alert_id=_uuid.uuid4(),
-                        model=model,
+                alert = self._regression.check(model, rubric_score.total, category=category)
+                self._regression.update(model, rubric_score.total, category=category)
+                if alert is not None:
+                    await postgres.insert_alert(
+                        alert_id=uuid.uuid4(),
+                        model=alert["model"],
                         metric=alert["metric"],
                         delta=alert["delta"],
                         window_avg=alert["window_avg"],
                         current_val=alert["current_val"],
+                        severity=alert.get("severity", "warning"),
+                        category=category,
+                        job_id=job_uuid,
                     )
-                    logger.warning(
-                        "regression_alert_fired",
-                        model=model, delta_pct=alert.get("delta_pct", 0),
-                    )
-            except Exception as e:
-                logger.error("regression_detection_failed", model=model, error=str(e))
+            except Exception as exc:
+                logger.warning("regression_check_failed", job_id=job_id_str, model=model, error=str(exc))
 
-        # 7. Check if ALL models for this job have completed
-        await self._check_job_completion(job_uuid, job.get("models", []))
+        await self._check_job_completion(job_uuid, expected_models, job.get("experiment_id"))
 
     async def _check_job_completion(
-        self, job_uuid: _uuid.UUID, expected_models: list[str],
+        self,
+        job_uuid: uuid.UUID,
+        expected_models: list[str],
+        experiment_id: Optional[str] = None,
     ) -> None:
-        """
-        Check if every model in the job's model list now has a result+score
-        row. If so, flip the job status to 'done'.
-        """
-        from db.postgres import get_pool, update_job_status
-
         try:
-            pool = await get_pool()
-            row = await pool.fetchrow(
+            pool_pg = await postgres.get_pool()
+            row = await pool_pg.fetchrow(
                 """
-                SELECT 
-                    COUNT(DISTINCT r.model) AS completed,
-                    COUNT(CASE WHEN left(r.response, 15) = '[Worker Failed]' THEN 1 END) AS errors
-                FROM results r
-                JOIN scores s ON s.result_id = r.result_id
-                WHERE r.job_id = $1
+                SELECT
+                    COUNT(DISTINCT model) AS completed,
+                    COUNT(*) FILTER (WHERE error_kind IS NOT NULL OR left(COALESCE(response, ''), 15) = '[Worker Failed]') AS failed_cnt
+                FROM results
+                WHERE job_id = $1
                 """,
                 job_uuid,
             )
-            completed = row["completed"] if row else 0
-            errors = row["errors"] if row else 0
-            
+            completed = int(row["completed"]) if row else 0
+            failed_cnt = int(row["failed_cnt"]) if row else 0
+
             if completed >= len(expected_models):
-                final_status = "completed_with_errors" if errors > 0 else "done"
-                await update_job_status(job_uuid, final_status)
-                logger.info("job_status_updated", job_id=str(job_uuid), status=final_status, completed=completed, expected=len(expected_models))
-        except Exception as e:
-            logger.error("failed_to_check_job_completion", job_id=str(job_uuid), error=str(e))
+                if failed_cnt >= len(expected_models):
+                    final_status = "failed"
+                elif failed_cnt > 0:
+                    final_status = "completed_with_errors"
+                else:
+                    final_status = "done"
 
-    async def _handle_worker_error(
+                await postgres.update_job_status(job_uuid, final_status)
+                await emit_lifecycle_event("Completed", str(job_uuid), detail=f"status={final_status}")
+                if experiment_id:
+                    await postgres.refresh_experiment_status(uuid.UUID(str(experiment_id)))
+        except Exception as exc:
+            logger.error("failed_to_check_job_completion", job_id=str(job_uuid), error=str(exc))
+
+    async def _handle_worker_failure(
         self,
-        job: dict,
+        job: dict[str, Any],
         model: str,
-        error: WorkerError,
+        exc: WorkerError,
+        expected_models: list[str],
     ) -> None:
-        """
-        Handle a worker failure: retry with backoff or send to DLQ.
-
-        Increments job['retry_count'], checks against MAX_RETRIES.
-        If retries remain, re-pushes to heap after a backoff delay.
-        If exhausted, pushes to the DeadLetterQueue.
-        """
-        retry_count = job.get("retry_count", 0)
-        job["retry_count"] = retry_count + 1
-
-        if self._backoff.should_retry(retry_count):
-            delay = self._backoff.next_delay(retry_count)
-            logger.warning(
-                "worker_error_retrying",
-                job_id=job.get("job_id", "?"), model=model, attempt=retry_count, delay_s=delay, error=str(error),
+        if exc.error_kind in ("rate_limit", "quota_exhausted"):
+            quota_manager.record_rate_limit(
+                model,
+                retry_after_s=exc.retry_after_s,
+                is_daily=(exc.error_kind == "quota_exhausted"),
             )
-            # Wait for backoff delay, then re-push
+
+        retry_count = int(job.get("retry_count", 0))
+        if exc.is_retryable and self._backoff.should_retry(retry_count):
+            delay = self._backoff.next_delay(retry_count, retry_after_s=exc.retry_after_s)
+            await emit_lifecycle_event(
+                "Retrying",
+                str(job.get("job_id", "")),
+                model=model,
+                detail=f"attempt={retry_count + 1} delay={round(delay, 1)}s ({exc.error_kind})",
+            )
             await asyncio.sleep(delay)
-            import copy
             retry_job = copy.deepcopy(job)
             retry_job["models"] = [model]
-            self._heap.push(retry_job, retry_job.get("priority", 5))
-        else:
-            logger.error(
-                "exhausted_retries_sent_to_dlq",
-                job_id=job.get("job_id", "?"), model=model, attempts=retry_count + 1, error=str(error),
+            retry_job["original_models"] = expected_models
+            retry_job["retry_count"] = retry_count + 1
+            await self._requeue(retry_job)
+            return
+
+        await self._handle_terminal_failure(job, model, expected_models, exc)
+
+    async def _handle_terminal_failure(
+        self,
+        job: dict[str, Any],
+        model: str,
+        expected_models: list[str],
+        exc: WorkerError,
+    ) -> None:
+        job_id_str = str(job.get("job_id", ""))
+        job_uuid = uuid.UUID(job_id_str)
+        spec = get_model(model)
+        provider = spec.provider if spec else "unknown"
+
+        dlq_job = copy.deepcopy(job)
+        dlq_job["models"] = [model]
+        await self._dlq.push(dlq_job, str(exc))
+        await emit_lifecycle_event("Failed", job_id_str, model=model, detail=f"{exc.error_kind}: {str(exc)[:100]}")
+
+        try:
+            result_id = uuid.uuid4()
+            await postgres.persist_result_and_score_tx(
+                result_id=result_id,
+                job_id=job_uuid,
+                model=model,
+                response=f"[Worker Failed] {exc}",
+                latency_ms=None,
+                tokens_used=None,
+                retry_count=job.get("retry_count", 0),
+                provider=provider,
+                error_kind=exc.error_kind,
+                error_message=str(exc)[:400],
+                score_id=uuid.uuid4(),
             )
-            await self._dlq.push(job)
-            
-            # Persist a failed result so the job can eventually reach 'done' or 'completed_with_errors'
-            from db.postgres import insert_result, insert_score
-            import uuid as _uuid
-            
-            job_id_str = job.get("job_id", "")
-            try:
-                job_uuid = _uuid.UUID(job_id_str)
-                result_id = _uuid.uuid4()
-                # Insert result with error message
-                await insert_result(
-                    result_id=result_id,
-                    job_id=job_uuid,
-                    model=model,
-                    response=f"[Worker Failed] {str(error)}",
-                    latency_ms=None,
-                    tokens_used=None,
-                    retry_count=retry_count + 1,
-                )
-                # Insert null score so the join in _check_job_completion counts it
-                score_id = _uuid.uuid4()
-                await insert_score(
-                    score_id=score_id,
-                    result_id=result_id,
-                    model=model,
-                    accuracy=None,
-                    relevance=None,
-                    coherence=None,
-                    safety=None,
-                    conciseness=None,
-                )
-                # Trigger completion check
-                await self._check_job_completion(job_uuid, job.get("models", []))
-            except Exception as e:
-                logger.error("failed_to_persist_dlq_result", job_id=job_id_str, error=str(e))
+        except Exception as db_exc:
+            logger.error("failed_to_record_dlq_result", job_id=job_id_str, model=model, error=str(db_exc))
+            setattr(db_exc, "_is_persistence_error", True)
+            raise
+
+        await self._check_job_completion(job_uuid, expected_models, job.get("experiment_id"))
