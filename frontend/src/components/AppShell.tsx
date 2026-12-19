@@ -1,142 +1,137 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import {
-  Activity,
-  AlertTriangle,
-  BookOpen,
-  FlaskConical,
-  GitCompare,
-  History,
-  LayoutDashboard,
-  Menu,
-  Moon,
-  Play,
-  Settings,
-  Sun,
-  Trophy,
-  X,
-} from "lucide-react";
+import { API_BASE, IS_DEMO_ONLY, apiRequest } from "@/lib/api";
 import { useAppContext } from "@/lib/app-context";
+import { MONO } from "@/components/UiPrimitives";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Overview", icon: LayoutDashboard },
-  { href: "/playground", label: "Playground", icon: Play },
-  { href: "/experiments", label: "Experiments", icon: FlaskConical },
-  { href: "/ab-testing", label: "Prompt A/B", icon: GitCompare },
-  { href: "/leaderboard", label: "Leaderboard", icon: Trophy },
-  { href: "/monitor", label: "Live Monitor", icon: Activity },
-  { href: "/alerts", label: "Regressions", icon: AlertTriangle },
-  { href: "/history", label: "History", icon: History },
-  { href: "/settings", label: "Settings", icon: Settings },
-  { href: "/docs", label: "Documentation", icon: BookOpen },
+  { href: "/", label: "Overview" },
+  { href: "/playground", label: "Playground" },
+  { href: "/experiments", label: "Experiments" },
+  { href: "/ab-testing", label: "A/B" },
+  { href: "/leaderboard", label: "Leaderboard" },
+  { href: "/monitor", label: "Monitor" },
+  { href: "/alerts", label: "Alerts" },
+  { href: "/history", label: "History" },
+  { href: "/settings", label: "Models" },
+  { href: "/docs", label: "Docs" },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const { demoMode, setDemoMode, theme, toggleTheme } = useAppContext();
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const { theme, toggleTheme } = useAppContext();
+  const [healthStatus, setHealthStatus] = useState<string>(IS_DEMO_ONLY ? "demo" : "checking");
+
+  useEffect(() => {
+    if (IS_DEMO_ONLY) {
+      setHealthStatus("demo");
+      return;
+    }
+    let active = true;
+    apiRequest<{ status: string }>("/health")
+      .then(({ data }) => {
+        if (active) setHealthStatus(data.status || "ok");
+      })
+      .catch((err) => {
+        if (active) setHealthStatus(err?.status ? `http-${err.status}` : "unreachable");
+      });
+    return () => {
+      active = false;
+    };
+  }, [pathname]);
 
   return (
-    <div className="min-h-screen flex bg-[var(--bg)] text-[var(--text)]">
-      {/* Sidebar */}
-      <aside
-        className={`fixed inset-y-0 left-0 z-40 w-60 border-r border-[var(--border)] bg-[var(--surface)] flex flex-col transition-transform lg:static lg:translate-x-0 ${
-          mobileOpen ? "translate-x-0" : "-translate-x-full"
-        }`}
+    <div style={{ maxWidth: "1024px", margin: "0 auto", padding: "0 1rem 2.5rem" }}>
+      <header
+        style={{
+          borderBottom: "1px solid var(--pico-muted-border-color, #d4d4d8)",
+          padding: "0.5rem 0",
+          marginBottom: "1.25rem",
+        }}
       >
-        <div className="h-14 px-4 flex items-center justify-between border-b border-[var(--border)]">
-          <Link href="/" className="flex items-center gap-2 font-semibold tracking-tight">
-            <span className="h-2.5 w-2.5 rounded-sm bg-[var(--accent)]" />
-            <span>ModelBench</span>
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--text-muted)]">
-              v2.0
-            </span>
-          </Link>
-          <button
-            onClick={() => setMobileOpen(false)}
-            className="lg:hidden p-1 text-[var(--text-muted)]"
-            aria-label="Close navigation"
+        <nav
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "0.5rem",
+            flexWrap: "wrap",
+          }}
+        >
+          <ul
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "0.45rem",
+              margin: 0,
+              padding: 0,
+              listStyle: "none",
+              flexWrap: "wrap",
+            }}
           >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = pathname === item.href;
-            return (
+            <li style={{ padding: 0, margin: 0 }}>
               <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setMobileOpen(false)}
-                className={`flex items-center gap-2.5 px-3 py-2 rounded-md text-sm transition-colors ${
-                  active
-                    ? "bg-[var(--accent-muted)] text-[var(--accent)] font-medium"
-                    : "text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-elevated)]"
-                }`}
+                href="/"
+                style={{ fontWeight: 700, fontSize: "0.88rem", textDecoration: "none", padding: "0.2rem 0.3rem", margin: 0 }}
               >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                ModelBench
               </Link>
-            );
-          })}
-        </nav>
-
-        <div className="p-3 border-t border-[var(--border)] space-y-2">
-          <div className="flex items-center justify-between px-2 py-1.5 rounded-md bg-[var(--surface-elevated)] border border-[var(--border)]">
-            <span className="text-xs font-medium">
-              {demoMode ? "Demo Mode" : "Live Mode"}
+            </li>
+            {NAV_ITEMS.map((item) => {
+              const active = pathname === item.href;
+              return (
+                <li key={item.href} style={{ padding: 0, margin: 0 }}>
+                  <Link
+                    href={item.href}
+                    style={{
+                      fontSize: "0.78rem",
+                      padding: "0.2rem 0.25rem",
+                      margin: 0,
+                      fontWeight: active ? 700 : 400,
+                      textDecoration: active ? "underline" : "none",
+                    }}
+                  >
+                    {item.label}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            <span style={{ ...MONO, fontSize: "0.72rem", whiteSpace: "nowrap" }}>
+              {IS_DEMO_ONLY ? "[demo] static-fixtures" : `[${healthStatus}] ${API_BASE}`}
             </span>
             <button
-              onClick={() => setDemoMode(!demoMode)}
-              className={`px-2 py-0.5 rounded text-xs font-mono transition-colors ${
-                demoMode
-                  ? "bg-amber-500/20 text-amber-400 border border-amber-500/40"
-                  : "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
-              }`}
+              type="button"
+              className="secondary outline"
+              onClick={toggleTheme}
+              style={{ padding: "0.15rem 0.45rem", fontSize: "0.75rem", margin: 0 }}
             >
-              {demoMode ? "DEMO" : "LIVE"}
+              {theme === "light" ? "Dark" : "Light"}
             </button>
           </div>
+        </nav>
+      </header>
+
+      {IS_DEMO_ONLY && (
+        <div
+          style={{
+            border: "1px solid var(--pico-muted-border-color, #d4d4d8)",
+            padding: "0.55rem 0.75rem",
+            marginBottom: "1rem",
+            fontSize: "0.85rem",
+          }}
+        >
+          <strong>Public Standalone Demo Mode:</strong> Displaying recorded free-tier benchmark runs
+          (<span style={MONO}>support-regression-5 v1.0.0</span>) and clearly labeled simulated execution
+          telemetry. Arbitrary live LLM API calls are disabled; no API keys are stored or uploaded.
         </div>
-      </aside>
+      )}
 
-      {/* Main content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-14 px-4 lg:px-6 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-1.5 rounded border border-[var(--border)]"
-              aria-label="Open navigation"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-            {demoMode && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                Demo Mode — Displaying recorded & simulated fixtures (no API quota used)
-              </span>
-            )}
-          </div>
-
-          <button
-            onClick={toggleTheme}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs border border-[var(--border)] hover:bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:text-[var(--text)]"
-            aria-label="Toggle theme"
-          >
-            {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            <span>{theme === "dark" ? "Light" : "Dark"}</span>
-          </button>
-        </header>
-
-        <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto">
-          {children}
-        </main>
-      </div>
+      <main>{children}</main>
     </div>
   );
 }

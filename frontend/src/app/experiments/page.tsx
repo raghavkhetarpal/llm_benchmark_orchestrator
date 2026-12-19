@@ -1,397 +1,249 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Download, FlaskConical, Loader2, Play, Upload } from "lucide-react";
-import { API_BASE, apiFetch } from "@/lib/api";
-import { useAppContext } from "@/lib/app-context";
-import type { ExperimentRecord, ModelSpec } from "@/lib/types";
-
-interface DatasetInfo {
-  id: string;
-  name: string;
-  description: string;
-  category: string;
-  license: string;
-  item_count: number;
-  items: Array<{ prompt: string; category: string }>;
-}
-
-interface ExperimentDetail {
-  experiment: ExperimentRecord;
-  jobs: Array<{ job_id: string; prompt: string; category: string; status: string; avg_score?: number | null }>;
-  model_summary: Array<{
-    model: string;
-    evaluations: number;
-    successes: number;
-    avg_score: number | null;
-    avg_latency_ms: number | null;
-    avg_tokens: number | null;
-  }>;
-}
+import React, { useCallback, useEffect, useState } from "react";
+import { ApiError, ApiResponseMeta, apiRequest } from "@/lib/api";
+import {
+  ErrorBanner,
+  JsonResponseView,
+  KeyValueList,
+  MONO,
+  RequestMetaBar,
+  TABLE_CELL,
+} from "@/components/UiPrimitives";
+import type { DatasetSpec, ExperimentDetailResponse, ExperimentRecord, ModelSpec } from "@/lib/types";
 
 export default function ExperimentsPage() {
-  const { demoMode } = useAppContext();
-  const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [models, setModels] = useState<ModelSpec[]>([]);
+  const [datasets, setDatasets] = useState<DatasetSpec[]>([]);
   const [experiments, setExperiments] = useState<ExperimentRecord[]>([]);
-  const [selectedExp, setSelectedExp] = useState<ExperimentDetail | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<ExperimentDetailResponse | null>(null);
 
-  const [name, setName] = useState("Core Multi-Model Eval");
-  const [datasetId, setDatasetId] = useState("math-and-logic");
-  const [customContent, setCustomContent] = useState("");
-  const [useCustom, setUseCustom] = useState(false);
-  const [selectedModels, setSelectedModels] = useState<string[]>(["qwen/qwen3.8-27b", "gemini-3.5-flash-lite"]);
-  const [validatedItems, setValidatedItems] = useState<Array<{ prompt: string; category: string }> | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [name, setName] = useState("Free-tier core-eval run");
+  const [description, setDescription] = useState("");
+  const [datasetId, setDatasetId] = useState("core-eval-7");
+  const [selectedModels, setSelectedModels] = useState<string[]>([]);
+  const [priority, setPriority] = useState(6);
+  const [temperature, setTemperature] = useState("0");
+  const [maxTokens, setMaxTokens] = useState(128);
 
-  const loadAll = async () => {
+  const [loading, setLoading] = useState(false);
+  const [meta, setMeta] = useState<ApiResponseMeta | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
+
+  const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setError(null);
     try {
-      const [ds, md] = await Promise.all([
-        apiFetch<{ datasets: DatasetInfo[] }>("/datasets"),
-        apiFetch<{ models: ModelSpec[] }>("/models"),
+      const [mRes, dRes, eRes] = await Promise.all([
+        apiRequest<{ models: ModelSpec[] }>("/models"),
+        apiRequest<{ datasets: DatasetSpec[] }>("/datasets"),
+        apiRequest<{ experiments: ExperimentRecord[] }>("/experiments?limit=20"),
       ]);
-      setDatasets(ds.datasets);
-      setModels(md.models);
-
-      if (demoMode) {
-        const ex = await apiFetch<{ experiments: ExperimentRecord[] }>("/demo/experiments");
-        setExperiments(ex.experiments);
-      } else {
-        const ex = await apiFetch<{ experiments: ExperimentRecord[] }>("/experiments");
-        setExperiments(ex.experiments);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load experiments");
+      const freeSelectable = (mRes.data.models || []).filter(
+        (m) => m.free_tier && !m.requires_billing && m.selectable && m.credentials_configured
+      );
+      setModels(freeSelectable);
+      setSelectedModels((prev) => (prev.length > 0 ? prev : freeSelectable.slice(0, 1).map((m) => m.model_id)));
+      setDatasets(dRes.data.datasets || []);
+      setExperiments(eRes.data.experiments || []);
+      setMeta(eRes.meta);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
+    } finally {
+      setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadAll();
-  }, [demoMode]);
+    loadInitial();
+  }, [loadInitial]);
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setCustomContent(String(reader.result || ""));
-      setUseCustom(true);
-      setValidatedItems(null);
-    };
-    reader.readAsText(file);
+  const toggleModel = (id: string) => {
+    setSelectedModels((prev) =>
+      prev.includes(id) ? prev.filter((m) => m !== id) : prev.length < 6 ? [...prev, id] : prev
+    );
   };
 
-  const handleValidate = async () => {
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || selectedModels.length === 0) return;
+    setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch<{ valid: boolean; items: Array<{ prompt: string; category: string }> }>(
-        "/experiments/validate",
-        { method: "POST", body: JSON.stringify({ content: customContent, format: "auto" }) }
-      );
-      setValidatedItems(res.items);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Dataset validation failed");
-    }
-  };
-
-  const handleCreate = async () => {
-    setError(null);
-    setSubmitting(true);
-    try {
-      if (demoMode) {
-        setError("Switch to Live Mode in the sidebar to run new batch experiments.");
-        return;
-      }
-      const payload: Record<string, unknown> = {
-        name,
-        models: selectedModels,
-      };
-      if (useCustom) {
-        if (!validatedItems) {
-          const valRes = await apiFetch<{ items: Array<{ prompt: string; category: string }> }>(
-            "/experiments/validate",
-            { method: "POST", body: JSON.stringify({ content: customContent, format: "auto" }) }
-          );
-          payload.items = valRes.items;
-        } else {
-          payload.items = validatedItems;
-        }
-      } else {
-        payload.dataset_id = datasetId;
-      }
-
-      const created = await apiFetch<ExperimentRecord>("/experiments", {
+      const createRes = await apiRequest<{ experiment_id: string }>("/experiments", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          name: name.trim(),
+          description: description.trim(),
+          dataset_id: datasetId,
+          models: selectedModels,
+          priority,
+          temperature: temperature === "" ? null : Number(temperature),
+          max_tokens: maxTokens,
+        }),
       });
-      await loadAll();
-      const detail = await apiFetch<ExperimentDetail>(`/experiments/${created.experiment_id}`);
-      setSelectedExp(detail);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to create experiment");
+      setMeta(createRes.meta);
+      const detailRes = await apiRequest<ExperimentDetailResponse>(
+        `/experiments/${createRes.data.experiment_id}`
+      );
+      setSelectedDetail(detailRes.data);
+      const listRes = await apiRequest<{ experiments: ExperimentRecord[] }>("/experiments?limit=20");
+      setExperiments(listRes.data.experiments || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
     } finally {
-      setSubmitting(false);
+      setLoading(false);
     }
   };
 
-  const inspectExperiment = async (id: string) => {
-    if (demoMode) return;
+  const handleReset = () => {
+    setName("Free-tier core-eval run");
+    setDescription("");
+    setDatasetId("core-eval-7");
+    setPriority(6);
+    setTemperature("0");
+    setMaxTokens(128);
+    setSelectedDetail(null);
+    setError(null);
+    loadInitial();
+  };
+
+  const fetchDetail = async (id: string) => {
+    setLoading(true);
+    setError(null);
     try {
-      const detail = await apiFetch<ExperimentDetail>(`/experiments/${id}`);
-      setSelectedExp(detail);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load experiment details");
+      const res = await apiRequest<ExperimentDetailResponse>(`/experiments/${id}`);
+      setSelectedDetail(res.data);
+      setMeta(res.meta);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
+    } finally {
+      setLoading(false);
     }
   };
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Batch Benchmark Experiments</h1>
-        <p className="text-sm text-[var(--text-muted)]">
-          Evaluate models across multi-prompt datasets (built-in suites or CSV/JSON uploads) with free-tier quota safeguards.
-        </p>
-      </div>
+    <div>
+      <h1>Experiments (POST /experiments)</h1>
+      <form onSubmit={handleSubmit}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+          <label>
+            Name
+            <input type="text" value={name} onChange={(e) => setName(e.target.value)} required disabled={loading} />
+          </label>
+          <label>
+            Dataset
+            <select value={datasetId} onChange={(e) => setDatasetId(e.target.value)} disabled={loading}>
+              {datasets.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.id} ({d.item_count} prompts)
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
 
-      {error && (
-        <div className="p-3 rounded-md border border-red-500/40 bg-red-500/10 text-red-400 text-sm">
-          {error}
+        <label>
+          Description
+          <input type="text" value={description} onChange={(e) => setDescription(e.target.value)} disabled={loading} />
+        </label>
+
+        <fieldset>
+          <legend>Selectable Free-Tier Models</legend>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: "0.35rem" }}>
+            {models.map((m) => (
+              <label key={m.model_id} style={{ display: "flex", alignItems: "center", gap: "0.4rem", margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={selectedModels.includes(m.model_id)}
+                  onChange={() => toggleModel(m.model_id)}
+                  disabled={loading}
+                />
+                <span style={MONO}>{m.model_id}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "0.75rem" }}>
+          <label>
+            Priority (1-10)
+            <input type="number" min={1} max={10} value={priority} onChange={(e) => setPriority(Number(e.target.value))} disabled={loading} />
+          </label>
+          <label>
+            Temperature (0-2)
+            <input type="number" min={0} max={2} step={0.1} value={temperature} onChange={(e) => setTemperature(e.target.value)} disabled={loading} />
+          </label>
+          <label>
+            Max Tokens (32-2048)
+            <input type="number" min={32} max={2048} value={maxTokens} onChange={(e) => setMaxTokens(Number(e.target.value))} disabled={loading} />
+          </label>
+        </div>
+
+        <div style={{ display: "flex", gap: "0.75rem" }}>
+          <button type="submit" disabled={loading || selectedModels.length === 0}>
+            {loading ? "Loading..." : "Submit"}
+          </button>
+          <button type="button" className="secondary outline" onClick={handleReset} disabled={loading}>
+            Reset
+          </button>
+        </div>
+      </form>
+
+      <RequestMetaBar meta={meta} resultCount={experiments.length} />
+      <ErrorBanner error={error} />
+
+      <h2>Experiment History</h2>
+      {experiments.length === 0 ? (
+        <p>No results returned.</p>
+      ) : (
+        <div style={{ overflowX: "auto" }}>
+          <table>
+            <thead>
+              <tr>
+                <th style={TABLE_CELL}>ID</th>
+                <th style={TABLE_CELL}>Name</th>
+                <th style={TABLE_CELL}>Dataset</th>
+                <th style={TABLE_CELL}>Status</th>
+                <th style={TABLE_CELL}>Prompts</th>
+                <th style={TABLE_CELL}>Created</th>
+                <th style={TABLE_CELL}>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {experiments.map((exp) => (
+                <tr key={exp.experiment_id}>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{exp.experiment_id.slice(0, 8)}</td>
+                  <td style={TABLE_CELL}>{exp.name}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{exp.dataset_name}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{exp.status}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{exp.total_prompts}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{exp.created_at}</td>
+                  <td style={TABLE_CELL}>
+                    <button type="button" className="secondary outline" onClick={() => fetchDetail(exp.experiment_id)} disabled={loading}>
+                      Fetch
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* Create Experiment */}
-        <div className="lg:col-span-2 p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-4">
-          <div className="flex items-center gap-2 text-sm font-medium">
-            <FlaskConical className="h-4 w-4 text-[var(--accent)]" />
-            <span>New Batch Experiment</span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs text-[var(--text-muted)] mb-1">Experiment Name</label>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-[var(--text-muted)] mb-1">Dataset Source</label>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setUseCustom(false)}
-                  className={`flex-1 py-1.5 rounded text-xs border ${
-                    !useCustom ? "border-[var(--accent)] bg-[var(--accent-muted)]" : "border-[var(--border)]"
-                  }`}
-                >
-                  Built-in Suite
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setUseCustom(true)}
-                  className={`flex-1 py-1.5 rounded text-xs border ${
-                    useCustom ? "border-[var(--accent)] bg-[var(--accent-muted)]" : "border-[var(--border)]"
-                  }`}
-                >
-                  CSV / JSON Upload
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {!useCustom ? (
-            <div className="space-y-2">
-              <select
-                value={datasetId}
-                onChange={(e) => setDatasetId(e.target.value)}
-                className="w-full rounded border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
-              >
-                {datasets.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name} — {d.category}
-                  </option>
-                ))}
-              </select>
-              {datasets.find((d) => d.id === datasetId) && (
-                <p className="text-xs text-[var(--text-muted)]">
-                  {datasets.find((d) => d.id === datasetId)?.description} (
-                  {datasets.find((d) => d.id === datasetId)?.license})
-                </p>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-[var(--text-muted)]">
-                  Paste CSV (header: prompt,category) or JSON array, or upload a file:
-                </span>
-                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--border)] text-xs cursor-pointer hover:bg-[var(--surface-elevated)]">
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>Choose File</span>
-                  <input type="file" accept=".csv,.json" onChange={handleFileUpload} className="hidden" />
-                </label>
-              </div>
-              <textarea
-                rows={4}
-                value={customContent}
-                onChange={(e) => {
-                  setCustomContent(e.target.value);
-                  setValidatedItems(null);
-                }}
-                placeholder='[{"prompt": "Explain CAP theorem", "category": "general"}]'
-                className="w-full rounded border border-[var(--border)] bg-[var(--bg)] p-2.5 text-xs font-mono"
-              />
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={handleValidate}
-                  className="px-3 py-1 rounded border border-[var(--border)] text-xs hover:bg-[var(--surface-elevated)]"
-                >
-                  Validate & Preview
-                </button>
-                {validatedItems && (
-                  <span className="text-xs text-emerald-400">
-                    Validated {validatedItems.length} prompts
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div>
-            <label className="block text-xs text-[var(--text-muted)] mb-1.5">
-              Target Models ({selectedModels.length} selected)
-            </label>
-            <div className="flex flex-wrap gap-1.5">
-              {models
-                .filter((m) => m.selectable)
-                .map((m) => {
-                  const active = selectedModels.includes(m.model_id);
-                  return (
-                    <button
-                      key={m.model_id}
-                      type="button"
-                      onClick={() =>
-                        setSelectedModels((prev) =>
-                          prev.includes(m.model_id)
-                            ? prev.filter((x) => x !== m.model_id)
-                            : [...prev, m.model_id]
-                        )
-                      }
-                      className={`px-2.5 py-1 rounded text-xs font-mono border ${
-                        active
-                          ? "border-[var(--accent)] bg-[var(--accent-muted)] text-[var(--accent)]"
-                          : "border-[var(--border)] text-[var(--text-muted)]"
-                      }`}
-                    >
-                      {m.model_id}
-                    </button>
-                  );
-                })}
-            </div>
-          </div>
-
-          <button
-            onClick={handleCreate}
-            disabled={submitting || selectedModels.length === 0}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium bg-[var(--accent)] text-white hover:opacity-90 disabled:opacity-50"
-          >
-            {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-            <span>Start Batch Experiment</span>
-          </button>
-        </div>
-
-        {/* Experiment List */}
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-3">
-          <h2 className="text-sm font-medium">Experiments</h2>
-          {experiments.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] py-6 text-center">No experiments yet.</p>
-          ) : (
-            <div className="space-y-2 max-h-[340px] overflow-y-auto">
-              {experiments.map((e) => (
-                <button
-                  key={e.experiment_id}
-                  onClick={() => inspectExperiment(e.experiment_id)}
-                  className="w-full text-left p-2.5 rounded border border-[var(--border)] hover:bg-[var(--surface-elevated)] space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium truncate">{e.name}</span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-[var(--border)]">
-                      {e.status}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    {e.completed_evaluations ?? 0}/{e.total_evaluations} evals · avg{" "}
-                    {e.avg_score ?? "—"}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Selected Experiment Detail */}
-      {selectedExp && (
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-semibold">{selectedExp.experiment.name}</h2>
-              <p className="text-xs text-[var(--text-muted)]">
-                Dataset: {selectedExp.experiment.dataset_name} · Status: {selectedExp.experiment.status}
-              </p>
-            </div>
-            <div className="flex gap-2">
-              <button
-                onClick={() => inspectExperiment(selectedExp.experiment.experiment_id)}
-                className="px-3 py-1.5 rounded border border-[var(--border)] text-xs hover:bg-[var(--surface-elevated)]"
-              >
-                Refresh
-              </button>
-              <a
-                href={`${API_BASE}/experiments/${selectedExp.experiment.experiment_id}/export?format=csv`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[var(--border)] text-xs hover:bg-[var(--surface-elevated)]"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span>Export CSV</span>
-              </a>
-            </div>
-          </div>
-
-          {selectedExp.model_summary.length > 0 && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-[var(--border)] text-[var(--text-muted)]">
-                    <th className="py-2 pr-4">Model</th>
-                    <th className="py-2 px-3">Evals</th>
-                    <th className="py-2 px-3">Successes</th>
-                    <th className="py-2 px-3">Avg Score</th>
-                    <th className="py-2 px-3">Avg Latency</th>
-                    <th className="py-2 pl-3">Avg Tokens</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {selectedExp.model_summary.map((ms) => (
-                    <tr key={ms.model} className="border-b border-[var(--border)]/50 font-mono">
-                      <td className="py-2 pr-4">{ms.model}</td>
-                      <td className="py-2 px-3">{ms.evaluations}</td>
-                      <td className="py-2 px-3">{ms.successes}</td>
-                      <td className="py-2 px-3 font-semibold">{ms.avg_score ?? "—"}</td>
-                      <td className="py-2 px-3">{ms.avg_latency_ms ? `${ms.avg_latency_ms} ms` : "—"}</td>
-                      <td className="py-2 pl-3">{ms.avg_tokens ?? "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
+      {selectedDetail && (
+        <section style={{ marginTop: "1rem" }}>
+          <h3>Experiment Detail</h3>
+          <KeyValueList
+            items={[
+              { label: "experiment_id", value: selectedDetail.experiment.experiment_id, mono: true },
+              { label: "name", value: selectedDetail.experiment.name },
+              { label: "dataset_name", value: selectedDetail.experiment.dataset_name, mono: true },
+              { label: "jobs_count", value: selectedDetail.jobs.length, mono: true },
+            ]}
+          />
+          <JsonResponseView data={selectedDetail} />
+        </section>
       )}
     </div>
   );

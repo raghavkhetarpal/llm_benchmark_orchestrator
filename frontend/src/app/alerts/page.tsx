@@ -1,114 +1,116 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { ApiError, ApiResponseMeta, apiRequest } from "@/lib/api";
 import {
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
-import { apiFetch } from "@/lib/api";
-import { useAppContext } from "@/lib/app-context";
+  ErrorBanner,
+  JsonResponseView,
+  MONO,
+  RequestMetaBar,
+  TABLE_CELL,
+} from "@/components/UiPrimitives";
 import type { AlertItem } from "@/lib/types";
 
-interface TrendPoint {
-  model: string;
-  category: string;
-  job_id: string;
-  total: number;
-  created_at: string;
-}
-
 export default function AlertsPage() {
-  const { demoMode } = useAppContext();
+  const [modelFilter, setModelFilter] = useState("");
+  const [limit, setLimit] = useState(50);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [trends, setTrends] = useState<TrendPoint[]>([]);
+  const [meta, setMeta] = useState<ApiResponseMeta | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+
+  const fetchAlerts = useCallback(async (model: string, lim: number) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({ limit: String(lim) });
+      if (model.trim()) qs.set("model", model.trim());
+      const res = await apiRequest<{ alerts: AlertItem[] }>(`/alerts?${qs.toString()}`);
+      setAlerts(res.data.alerts || []);
+      setMeta(res.meta);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (demoMode) {
-      apiFetch<{ alerts: AlertItem[] }>("/demo/alerts")
-        .then((r) => setAlerts(r.alerts))
-        .catch(() => {});
-      setTrends([]);
-    } else {
-      apiFetch<{ alerts: AlertItem[] }>("/alerts?limit=50")
-        .then((r) => setAlerts(r.alerts))
-        .catch(() => {});
-      apiFetch<{ trends: TrendPoint[] }>("/metrics/trends?limit=80")
-        .then((r) => setTrends(r.trends))
-        .catch(() => {});
-    }
-  }, [demoMode]);
+    fetchAlerts("", 50);
+  }, [fetchAlerts]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    fetchAlerts(modelFilter, limit);
+  };
+
+  const handleReset = () => {
+    setModelFilter("");
+    setLimit(50);
+    fetchAlerts("", 50);
+  };
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Regression Monitoring</h1>
-        <p className="text-sm text-[var(--text-muted)]">
-          Category-aware sliding-window detector (default window=10, threshold=10%) comparing recent scores against rolling baselines within the same task category.
-        </p>
-      </div>
+    <div>
+      <h1>Regression Alerts (GET /alerts)</h1>
+      <form onSubmit={handleSubmit} style={{ display: "flex", gap: "0.75rem", alignItems: "end", flexWrap: "wrap" }}>
+        <label style={{ margin: 0 }}>
+          Model (optional)
+          <input type="text" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)} disabled={loading} />
+        </label>
+        <label style={{ margin: 0 }}>
+          Limit
+          <input type="number" min={1} max={100} value={limit} onChange={(e) => setLimit(Number(e.target.value))} disabled={loading} />
+        </label>
+        <button type="submit" disabled={loading}>
+          {loading ? "Loading..." : "Fetch"}
+        </button>
+        <button type="button" className="secondary outline" onClick={handleReset} disabled={loading}>
+          Reset
+        </button>
+      </form>
 
-      {trends.length > 0 && (
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-          <h2 className="text-sm font-medium mb-2">Recent Quality Score Trend</h2>
-          <div className="h-60">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={trends}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
-                <XAxis
-                  dataKey="created_at"
-                  tickFormatter={(v) => new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                  tick={{ fill: "#a1a1aa", fontSize: 11 }}
-                />
-                <YAxis domain={[0, 10]} tick={{ fill: "#a1a1aa", fontSize: 11 }} />
-                <Tooltip />
-                <Line type="monotone" dataKey="total" stroke="#3b82f6" dot={{ r: 3 }} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+      <RequestMetaBar meta={meta} resultCount={alerts.length} />
+      <ErrorBanner error={error} />
+
+      {loading && alerts.length === 0 ? (
+        <p>Loading...</p>
+      ) : alerts.length === 0 ? (
+        <p>No results returned.</p>
+      ) : (
+        <div style={{ overflowX: "auto" }}>
+          <table>
+            <thead>
+              <tr>
+                <th style={TABLE_CELL}>Model</th>
+                <th style={TABLE_CELL}>Category</th>
+                <th style={TABLE_CELL}>Metric</th>
+                <th style={TABLE_CELL}>Window Avg</th>
+                <th style={TABLE_CELL}>Current</th>
+                <th style={TABLE_CELL}>Delta %</th>
+                <th style={TABLE_CELL}>Severity</th>
+                <th style={TABLE_CELL}>Fired At</th>
+              </tr>
+            </thead>
+            <tbody>
+              {alerts.map((a) => (
+                <tr key={a.alert_id}>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.model}</td>
+                  <td style={TABLE_CELL}>{a.category}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.metric}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.window_avg}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.current_val}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.delta_pct}%</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.severity}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{a.fired_at}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 
-      <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-        <h2 className="text-sm font-medium mb-3">Detected Quality Drops</h2>
-        {alerts.length === 0 ? (
-          <div className="py-8 text-center text-sm text-[var(--text-muted)]">
-            No regression alerts fired. Alerts trigger when a score drops more than 10% below the rolling baseline for the same (model, category).
-          </div>
-        ) : (
-          <div className="space-y-2">
-            {alerts.map((a) => (
-              <div
-                key={a.alert_id}
-                className="p-3 rounded border border-amber-500/30 bg-amber-500/5 flex flex-wrap items-center justify-between gap-3 text-xs"
-              >
-                <div className="flex items-center gap-2.5">
-                  <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
-                  <div>
-                    <div className="font-mono font-semibold">
-                      {a.model} <span className="text-[var(--text-muted)]">({a.category})</span>
-                    </div>
-                    <div className="text-[var(--text-muted)]">
-                      Baseline {a.window_avg} → Current {a.current_val} · Fired{" "}
-                      {new Date(a.fired_at).toLocaleString()}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 font-mono">
-                  <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-400">
-                    -{a.delta_pct}% ({a.severity})
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      <JsonResponseView data={{ alerts }} />
     </div>
   );
 }

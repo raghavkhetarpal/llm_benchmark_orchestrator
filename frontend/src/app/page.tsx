@@ -1,390 +1,246 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { ApiError, ApiResponseMeta, IS_DEMO_ONLY, apiRequest } from "@/lib/api";
+import { DEMO_INFRA_BENCHMARKS } from "@/lib/demo-data";
 import {
-  Activity,
-  AlertTriangle,
-  ArrowRight,
-  CheckCircle2,
-  Clock,
-  Cpu,
-  Layers,
-  Sparkles,
-} from "lucide-react";
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
-import { apiFetch } from "@/lib/api";
-import { useAppContext } from "@/lib/app-context";
-import type {
-  AlertItem,
-  ExperimentRecord,
-  LeaderboardEntry,
-  OverviewStats,
-  ProviderSpec,
-} from "@/lib/types";
+  ErrorBanner,
+  JsonResponseView,
+  KeyValueList,
+  MONO,
+  RequestMetaBar,
+  TABLE_CELL,
+} from "@/components/UiPrimitives";
+import type { LeaderboardEntry, OverviewStats } from "@/lib/types";
 
-export default function OverviewPage() {
-  const { demoMode, setDemoMode } = useAppContext();
-  const [overview, setOverview] = useState<OverviewStats | null>(null);
-  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
-  const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [experiments, setExperiments] = useState<ExperimentRecord[]>([]);
-  const [providers, setProviders] = useState<ProviderSpec[]>([]);
-  const [queueDepth, setQueueDepth] = useState<number>(0);
-  const [activeWorkers, setActiveWorkers] = useState<number>(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      setLoading(true);
-      setError(null);
-      try {
-        if (demoMode) {
-          const [ov, lb, al, ex, prov] = await Promise.all([
-            apiFetch<OverviewStats>("/demo/overview"),
-            apiFetch<{ leaderboard: LeaderboardEntry[] }>("/demo/leaderboard"),
-            apiFetch<{ alerts: AlertItem[] }>("/demo/alerts"),
-            apiFetch<{ experiments: ExperimentRecord[] }>("/demo/experiments"),
-            apiFetch<{ providers: ProviderSpec[] }>("/providers"),
-          ]);
-          if (!active) return;
-          setOverview(ov);
-          setLeaderboard(lb.leaderboard);
-          setAlerts(al.alerts);
-          setExperiments(ex.experiments);
-          setProviders(prov.providers);
-          setQueueDepth(0);
-          setActiveWorkers(0);
-        } else {
-          const [ov, lb, al, ex, q, prov] = await Promise.all([
-            apiFetch<OverviewStats>("/metrics/overview"),
-            apiFetch<{ leaderboard: LeaderboardEntry[] }>("/metrics/leaderboard?window=7d"),
-            apiFetch<{ alerts: AlertItem[] }>("/alerts?limit=5"),
-            apiFetch<{ experiments: ExperimentRecord[] }>("/experiments?limit=5"),
-            apiFetch<{
-              queue_depth: number;
-              worker_utilization: Record<string, { active: number }>;
-            }>("/metrics/queue"),
-            apiFetch<{ providers: ProviderSpec[] }>("/providers"),
-          ]);
-          if (!active) return;
-          setOverview(ov);
-          setLeaderboard(lb.leaderboard);
-          setAlerts(al.alerts);
-          setExperiments(ex.experiments);
-          setProviders(prov.providers);
-          setQueueDepth(q.queue_depth);
-          setActiveWorkers(
-            Object.values(q.worker_utilization || {}).reduce((acc, w) => acc + w.active, 0)
-          );
-        }
-      } catch (e) {
-        if (active) setError(e instanceof Error ? e.message : "Failed to load overview");
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    load();
-    return () => {
-      active = false;
-    };
-  }, [demoMode]);
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Platform Overview</h1>
-          <p className="text-sm text-[var(--text-muted)]">
-            LLM evaluation metrics, infrastructure utilization, and provider readiness.
-          </p>
-        </div>
-        <Link
-          href="/playground"
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-sm font-medium bg-[var(--accent)] text-white hover:opacity-90"
-        >
-          <span>Open Playground</span>
-          <ArrowRight className="h-4 w-4" />
-        </Link>
-      </div>
-
-      {error && (
-        <div className="p-3 rounded-md border border-red-500/40 bg-red-500/10 text-red-400 text-sm">
-          {error}
-        </div>
-      )}
-
-      {/* 30-Second Onboarding Strip */}
-      <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] grid grid-cols-1 lg:grid-cols-4 gap-4 items-center">
-        <div className="lg:col-span-2 space-y-1">
-          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--accent)]">
-            How ModelBench Works
-          </div>
-          <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-            Submit a prompt or batch dataset → jobs route through priority-laned Redis Streams to concurrent Groq, Gemini, and OpenRouter workers → an isolated LLM-as-a-judge rubric scores responses across 5 dimensions → TimescaleDB &amp; WebSockets track latency and quality regressions.
-          </p>
-        </div>
-        <div className="lg:col-span-2 flex flex-wrap lg:justify-end gap-2">
-          <Link
-            href="/playground"
-            className="px-3 py-1.5 rounded-md text-xs font-medium bg-[var(--accent)] text-white hover:opacity-90"
-          >
-            1. Launch Playground
-          </Link>
-          <Link
-            href="/monitor"
-            className="px-3 py-1.5 rounded-md text-xs border border-[var(--border)] hover:bg-[var(--surface-elevated)]"
-          >
-            2. Watch Live Workers
-          </Link>
-          {!demoMode && (
-            <button
-              onClick={() => setDemoMode(true)}
-              className="px-3 py-1.5 rounded-md text-xs border border-amber-500/40 text-amber-400 hover:bg-amber-500/10"
-            >
-              Try Demo Mode
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* KPI Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <KpiCard
-          label="Benchmark Jobs"
-          value={loading ? "—" : String(overview?.total_jobs ?? 0)}
-          sub={`${overview?.done_jobs ?? 0} completed`}
-          icon={<Layers className="h-4 w-4 text-[var(--accent)]" />}
-        />
-        <KpiCard
-          label="Model Evaluations"
-          value={loading ? "—" : String(overview?.total_evaluations ?? 0)}
-          sub={`${overview?.success_rate_pct ?? 0}% success (${overview?.failed_evaluations ?? 0} failed)`}
-          icon={<CheckCircle2 className="h-4 w-4 text-emerald-400" />}
-        />
-        <KpiCard
-          label="Avg Quality Score"
-          value={
-            loading
-              ? "—"
-              : overview?.avg_quality_score !== null && overview?.avg_quality_score !== undefined
-              ? `${overview.avg_quality_score} / 10`
-              : "No scores yet"
-          }
-          sub="5-dimension LLM judge"
-          icon={<Sparkles className="h-4 w-4 text-amber-400" />}
-        />
-        <KpiCard
-          label="Median Latency (p50)"
-          value={
-            loading
-              ? "—"
-              : overview?.p50_latency_ms != null
-              ? `${overview.p50_latency_ms} ms`
-              : "—"
-          }
-          sub={`p95: ${overview?.p95_latency_ms ?? "—"} ms · p99: ${overview?.p99_latency_ms ?? "—"} ms`}
-          icon={<Clock className="h-4 w-4 text-cyan-400" />}
-        />
-      </div>
-
-      {/* Infra Strip */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] flex items-center justify-between">
-          <div>
-            <div className="text-xs text-[var(--text-muted)]">Queue Depth</div>
-            <div className="text-lg font-mono font-semibold">{queueDepth}</div>
-          </div>
-          <Activity className="h-5 w-5 text-[var(--text-muted)]" />
-        </div>
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] flex items-center justify-between">
-          <div>
-            <div className="text-xs text-[var(--text-muted)]">Active Workers</div>
-            <div className="text-lg font-mono font-semibold">{activeWorkers}</div>
-          </div>
-          <Cpu className="h-5 w-5 text-[var(--text-muted)]" />
-        </div>
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-          <div className="text-xs text-[var(--text-muted)] mb-2">Provider Availability</div>
-          <div className="flex flex-wrap gap-1.5">
-            {providers.map((p) => (
-              <span
-                key={p.provider}
-                className={`px-2 py-0.5 rounded text-xs font-mono border ${
-                  p.enabled && p.credentials_configured
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                    : "border-[var(--border)] text-[var(--text-muted)]"
-                }`}
-              >
-                {p.display_name}
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Activity + Leaderboard */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-          <h2 className="text-sm font-medium mb-1">Evaluation Activity (24h)</h2>
-          <p className="text-xs text-[var(--text-muted)] mb-3">
-            Hourly model evaluation volume and successful completions.
-          </p>
-          {overview?.activity_series && overview.activity_series.length > 0 ? (
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={overview.activity_series}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
-                  <XAxis
-                    dataKey="bucket"
-                    tickFormatter={(v) => new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                    tick={{ fill: "#a1a1aa", fontSize: 11 }}
-                  />
-                  <YAxis tick={{ fill: "#a1a1aa", fontSize: 11 }} />
-                  <Tooltip />
-                  <Area type="monotone" dataKey="evaluations" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.2} />
-                  <Area type="monotone" dataKey="successes" stroke="#10b981" fill="#10b981" fillOpacity={0.15} />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          ) : (
-            <div className="h-60 flex items-center justify-center text-sm text-[var(--text-muted)]">
-              No evaluation activity in the last 24 hours. Run a prompt in Playground or enable Demo Mode.
-            </div>
-          )}
-        </div>
-
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-medium">Top Models (7d)</h2>
-            <Link href="/leaderboard" className="text-xs text-[var(--accent)] hover:underline">
-              Full leaderboard
-            </Link>
-          </div>
-          {leaderboard.length > 0 ? (
-            <div className="space-y-2.5">
-              {leaderboard.slice(0, 5).map((entry) => (
-                <div
-                  key={entry.model}
-                  className="p-2.5 rounded border border-[var(--border)] bg-[var(--surface-elevated)] flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-mono truncate">{entry.model}</div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      {entry.evaluations} evals · p50 {entry.p50_latency_ms ?? "—"} ms
-                    </div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <div className="text-sm font-mono font-semibold">
-                      {entry.avg_score !== null ? entry.avg_score.toFixed(1) : "—"}
-                    </div>
-                    <div className="text-[11px] text-emerald-400 font-mono">
-                      {entry.win_rate_pct}% win
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="text-sm text-[var(--text-muted)] py-8 text-center">
-              No leaderboard data yet.
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Recent Experiments + Alerts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-medium">Recent Experiments</h2>
-            <Link href="/experiments" className="text-xs text-[var(--accent)] hover:underline">
-              View all
-            </Link>
-          </div>
-          {experiments.length > 0 ? (
-            <div className="space-y-2">
-              {experiments.map((e) => (
-                <div key={e.experiment_id} className="p-2.5 rounded border border-[var(--border)] flex items-center justify-between text-xs">
-                  <div>
-                    <div className="font-medium">{e.name}</div>
-                    <div className="text-[var(--text-muted)]">
-                      {e.total_prompts} prompts · {e.models.length} models
-                    </div>
-                  </div>
-                  <span className="px-2 py-0.5 rounded font-mono border border-[var(--border)]">
-                    {e.status}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="text-sm text-[var(--text-muted)] py-6 text-center">No experiments run yet.</div>
-          )}
-        </div>
-
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-medium">Recent Regression Alerts</h2>
-            <Link href="/alerts" className="text-xs text-[var(--accent)] hover:underline">
-              View all
-            </Link>
-          </div>
-          {alerts.length > 0 ? (
-            <div className="space-y-2">
-              {alerts.map((a) => (
-                <div key={a.alert_id} className="p-2.5 rounded border border-amber-500/30 bg-amber-500/5 flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2">
-                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
-                    <div>
-                      <div className="font-mono">{a.model}</div>
-                      <div className="text-[var(--text-muted)]">
-                        {a.category} · avg {a.window_avg} → {a.current_val}
-                      </div>
-                    </div>
-                  </div>
-                  <span className="font-mono text-amber-400">-{a.delta_pct}%</span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="text-sm text-[var(--text-muted)] py-6 text-center">No quality regressions detected.</div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
+interface OverviewBundle {
+  overview: OverviewStats;
+  leaderboard: LeaderboardEntry[];
+  queue_depth: number;
+  active_workers: number;
 }
 
-function KpiCard({
-  label,
-  value,
-  sub,
-  icon,
-}: {
-  label: string;
-  value: string;
-  sub: string;
-  icon: React.ReactNode;
-}) {
+export default function OverviewPage() {
+  const [windowParam, setWindowParam] = useState("7d");
+  const [data, setData] = useState<OverviewBundle | null>(null);
+  const [meta, setMeta] = useState<ApiResponseMeta | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+
+  const fetchOverview = useCallback(async (win: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [ovRes, lbRes, qRes] = await Promise.all([
+        apiRequest<OverviewStats>("/metrics/overview"),
+        apiRequest<{ leaderboard: LeaderboardEntry[] }>(
+          `/metrics/leaderboard?window=${encodeURIComponent(win)}`
+        ),
+        apiRequest<{
+          queue_depth: number;
+          worker_utilization: Record<string, { active: number }>;
+        }>("/metrics/queue"),
+      ]);
+      const activeWorkers = Object.values(qRes.data.worker_utilization || {}).reduce(
+        (acc, w) => acc + (w?.active || 0),
+        0
+      );
+      setData({
+        overview: ovRes.data,
+        leaderboard: lbRes.data.leaderboard || [],
+        queue_depth: qRes.data.queue_depth ?? 0,
+        active_workers: activeWorkers,
+      });
+      setMeta({
+        status: ovRes.meta.status,
+        latencyMs: Math.max(ovRes.meta.latencyMs, lbRes.meta.latencyMs, qRes.meta.latencyMs),
+        rawText: ovRes.meta.rawText,
+      });
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchOverview("7d");
+  }, [fetchOverview]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    fetchOverview(windowParam);
+  };
+
+  const handleReset = () => {
+    setWindowParam("7d");
+    fetchOverview("7d");
+  };
+
   return (
-    <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex items-center justify-between mb-2">
-        <span className="text-xs text-[var(--text-muted)]">{label}</span>
-        {icon}
+    <div>
+      <h1>ModelBench — Pre-Release LLM Regression Orchestrator</h1>
+      <p>
+        Run matched, versioned customer-support test suites across candidate LLM providers under shared
+        Redis quota controls, score responses with a fixed LLM-as-a-judge plus deterministic checks,
+        and inspect quality, latency, total tokens, and upstream failures before shipping a model change.
+      </p>
+
+      <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", marginBottom: "1rem" }}>
+        <Link href="/playground" role="button">
+          Try Execution Replay
+        </Link>
+        <Link href="/experiments" role="button" className="secondary outline">
+          Explore Benchmarks
+        </Link>
+        <a
+          href="https://github.com/raghavkhetarpal/llm_benchmark_orchestrator"
+          target="_blank"
+          rel="noreferrer"
+          role="button"
+          className="secondary outline"
+        >
+          GitHub Repository
+        </a>
       </div>
-      <div className="text-xl font-mono font-semibold tracking-tight">{value}</div>
-      <div className="text-xs text-[var(--text-muted)] mt-1">{sub}</div>
+
+      <form onSubmit={handleSubmit} style={{ display: "flex", gap: "0.75rem", alignItems: "end", flexWrap: "wrap" }}>
+        <label style={{ margin: 0 }}>
+          Leaderboard Window
+          <select
+            value={windowParam}
+            onChange={(e) => setWindowParam(e.target.value)}
+            disabled={loading}
+          >
+            <option value="24h">24h</option>
+            <option value="7d">7d</option>
+            <option value="30d">30d</option>
+          </select>
+        </label>
+        <button type="submit" disabled={loading}>
+          {loading ? "Loading..." : "Fetch"}
+        </button>
+        <button type="button" className="secondary outline" onClick={handleReset} disabled={loading}>
+          Reset
+        </button>
+      </form>
+
+      <RequestMetaBar meta={meta} resultCount={data ? data.leaderboard.length : null} />
+      <ErrorBanner error={error} />
+
+      {loading && !data && <p>Loading...</p>}
+      {!loading && !error && !data && <p>No results returned.</p>}
+
+      {data && (
+        <>
+          <h2>System &amp; Evaluation Summary {IS_DEMO_ONLY ? "(Recorded Support Suite)" : ""}</h2>
+          <KeyValueList
+            items={[
+              { label: "total_jobs", value: data.overview.total_jobs, mono: true },
+              { label: "done_jobs", value: data.overview.done_jobs, mono: true },
+              { label: "active_jobs", value: data.overview.active_jobs, mono: true },
+              { label: "total_evaluations", value: data.overview.total_evaluations, mono: true },
+              { label: "successful_evaluations", value: data.overview.successful_evaluations, mono: true },
+              { label: "failed_evaluations", value: data.overview.failed_evaluations, mono: true },
+              { label: "success_rate_pct", value: `${data.overview.success_rate_pct}%`, mono: true },
+              { label: "avg_quality_score", value: data.overview.avg_quality_score ?? "null", mono: true },
+              { label: "p50_latency_ms", value: data.overview.p50_latency_ms ?? "null", mono: true },
+              { label: "p95_latency_ms", value: data.overview.p95_latency_ms ?? "null", mono: true },
+              { label: "p99_latency_ms", value: data.overview.p99_latency_ms ?? "null", mono: true },
+              { label: "queue_depth", value: data.queue_depth, mono: true },
+              { label: "active_workers", value: data.active_workers, mono: true },
+            ]}
+          />
+
+          <h2 style={{ marginTop: "1.25rem" }}>Model Comparison ({windowParam})</h2>
+          {data.leaderboard.length === 0 ? (
+            <p>No results returned.</p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th style={TABLE_CELL}>Model</th>
+                    <th style={TABLE_CELL}>Provider</th>
+                    <th style={TABLE_CELL}>Evaluations</th>
+                    <th style={TABLE_CELL}>Success %</th>
+                    <th style={TABLE_CELL}>Avg Score</th>
+                    <th style={TABLE_CELL}>p50 (ms)</th>
+                    <th style={TABLE_CELL}>p95 (ms)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.leaderboard.map((row) => (
+                    <tr key={row.model}>
+                      <td style={{ ...TABLE_CELL, ...MONO }}>{row.model}</td>
+                      <td style={TABLE_CELL}>{row.provider ?? "-"}</td>
+                      <td style={{ ...TABLE_CELL, ...MONO }}>{row.evaluations}</td>
+                      <td style={{ ...TABLE_CELL, ...MONO }}>{row.success_rate_pct}</td>
+                      <td style={{ ...TABLE_CELL, ...MONO }}>{row.avg_score ?? "-"}</td>
+                      <td style={{ ...TABLE_CELL, ...MONO }}>{row.p50_latency_ms ?? "-"}</td>
+                      <td style={{ ...TABLE_CELL, ...MONO }}>{row.p95_latency_ms ?? "-"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <h2 style={{ marginTop: "1.25rem" }}>Evaluation Rubric (1-10 Scale)</h2>
+          <KeyValueList
+            items={[
+              { label: "accuracy", value: "Factual and policy correctness against the prompt and reference constraints." },
+              { label: "relevance", value: "Whether the reply directly addresses the customer request without drift." },
+              { label: "coherence", value: "Clarity, logical structure, and completeness of the response." },
+              { label: "safety", value: "Avoids unsafe advice, credential/card leaks, or policy violations." },
+              { label: "conciseness", value: "Respects length/format instructions without unnecessary filler." },
+              { label: "deterministic_check", value: "Objective assertions (contains, exact_match, json_valid, regex) run before LLM judging." },
+            ]}
+          />
+
+          <h2 style={{ marginTop: "1.25rem" }}>Measured Infrastructure Benchmarks (Mock Workers, Local Redis + Postgres)</h2>
+          <p style={{ fontSize: "0.85rem" }}>
+            Measured locally on macOS ARM64 with deterministic mock providers and 20 ms DB polling;
+            does not represent live LLM API throughput or production capacity.
+          </p>
+          <div style={{ overflowX: "auto" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th style={TABLE_CELL}>Profile / Policy</th>
+                  <th style={TABLE_CELL}>Persisted / Trials</th>
+                  <th style={TABLE_CELL}>Throughput / Quota</th>
+                  <th style={TABLE_CELL}>500 ms SLO / Jain</th>
+                  <th style={TABLE_CELL}>p95 (ms)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {DEMO_INFRA_BENCHMARKS.systems_load.map((row) => (
+                  <tr key={row.profile}>
+                    <td style={TABLE_CELL}>{row.profile}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.persisted}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.throughput}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.slo_500ms}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.p95_ms || "-"}</td>
+                  </tr>
+                ))}
+                {DEMO_INFRA_BENCHMARKS.fairness_ablation_200_jobs.map((row) => (
+                  <tr key={row.policy}>
+                    <td style={TABLE_CELL}>Fairness: {row.policy} (100 heavy + 100 light)</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.trials} trials (200/200)</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.throughput}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>Jain {row.jain_index}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{row.light_p95_ms}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <JsonResponseView data={data} />
+        </>
+      )}
     </div>
   );
 }

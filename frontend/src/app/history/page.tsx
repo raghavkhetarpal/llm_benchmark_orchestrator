@@ -1,247 +1,172 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Download, Eye, Search, Trash2 } from "lucide-react";
-import { API_BASE, apiFetch } from "@/lib/api";
-import { useAppContext } from "@/lib/app-context";
+import React, { useCallback, useEffect, useState } from "react";
+import { ApiError, ApiResponseMeta, apiRequest } from "@/lib/api";
+import {
+  ErrorBanner,
+  JsonResponseView,
+  KeyValueList,
+  MONO,
+  RequestMetaBar,
+  TABLE_CELL,
+} from "@/components/UiPrimitives";
 import type { JobStatusResponse } from "@/lib/types";
 
-interface HistoryItem {
+interface HistoryJobRow {
   job_id: string;
   prompt: string;
   models: string[];
-  priority: number;
   status: string;
   category: string;
-  created_at: string;
-  completed_at?: string | null;
-  completed_models?: number;
   avg_score?: number | null;
+  created_at: string;
 }
 
 export default function HistoryPage() {
-  const { demoMode } = useAppContext();
-  const [items, setItems] = useState<HistoryItem[]>([]);
-  const [total, setTotal] = useState(0);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const [page, setPage] = useState(0);
+  const [limit, setLimit] = useState(25);
+  const [jobs, setJobs] = useState<HistoryJobRow[]>([]);
   const [selectedJob, setSelectedJob] = useState<JobStatusResponse | null>(null);
-  const limit = 15;
+  const [meta, setMeta] = useState<ApiResponseMeta | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
 
-  const load = async () => {
-    if (demoMode) {
-      const res = await apiFetch<{ jobs: JobStatusResponse[] }>("/demo/jobs");
-      setItems(
-        res.jobs.map((j) => ({
-          job_id: j.job_id,
-          prompt: j.prompt,
-          models: j.results.map((r) => r.model),
-          priority: 1,
-          status: j.status,
-          category: j.category,
-          created_at: j.created_at,
-          completed_at: j.completed_at,
-        }))
-      );
-      setTotal(res.jobs.length);
-      return;
+  const fetchHistory = useCallback(async (q: string, st: string, lim: number) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({ limit: String(lim) });
+      if (q.trim()) qs.set("search", q.trim());
+      if (st.trim()) qs.set("status", st.trim());
+      const res = await apiRequest<{ jobs: HistoryJobRow[] }>(`/benchmark/history?${qs.toString()}`);
+      setJobs(res.data.jobs || []);
+      setMeta(res.meta);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
+    } finally {
+      setLoading(false);
     }
-    const params = new URLSearchParams({ limit: String(limit), offset: String(page * limit) });
-    if (search.trim()) params.set("search", search.trim());
-    if (statusFilter) params.set("status", statusFilter);
-    const res = await apiFetch<{ total: number; jobs: HistoryItem[] }>(
-      `/benchmark/history?${params.toString()}`
-    );
-    setItems(res.jobs);
-    setTotal(res.total);
-  };
+  }, []);
 
   useEffect(() => {
-    load().catch(() => {});
-  }, [demoMode, page, statusFilter]);
+    fetchHistory("", "", 25);
+  }, [fetchHistory]);
 
-  const inspect = async (jobId: string) => {
-    if (demoMode) {
-      const res = await apiFetch<{ jobs: JobStatusResponse[] }>("/demo/jobs");
-      const found = res.jobs.find((j) => j.job_id === jobId) || null;
-      setSelectedJob(found);
-      return;
-    }
-    const detail = await apiFetch<JobStatusResponse>(`/benchmark/${jobId}`);
-    setSelectedJob(detail);
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    fetchHistory(search, statusFilter, limit);
   };
 
-  const handleDelete = async (jobId: string) => {
-    if (demoMode) return;
-    await apiFetch(`/benchmark/${jobId}`, { method: "DELETE" });
-    if (selectedJob?.job_id === jobId) setSelectedJob(null);
-    load();
+  const handleReset = () => {
+    setSearch("");
+    setStatusFilter("");
+    setLimit(25);
+    setSelectedJob(null);
+    fetchHistory("", "", 25);
+  };
+
+  const fetchJobDetail = async (jobId: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<JobStatusResponse>(`/benchmark/${jobId}`);
+      setSelectedJob(res.data);
+      setMeta(res.meta);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Benchmark History</h1>
-        <p className="text-sm text-[var(--text-muted)]">
-          Search, filter, inspect, export, and manage persisted benchmark runs.
-        </p>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="h-4 w-4 absolute left-3 top-2.5 text-[var(--text-muted)]" />
-          <input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                setPage(0);
-                load();
-              }
-            }}
-            placeholder="Search prompts (press Enter)..."
-            className="w-full rounded border border-[var(--border)] bg-[var(--surface)] pl-9 pr-3 py-2 text-xs"
-          />
-        </div>
-        <select
-          value={statusFilter}
-          onChange={(e) => {
-            setPage(0);
-            setStatusFilter(e.target.value);
-          }}
-          className="rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
-        >
-          <option value="">All Statuses</option>
-          <option value="done">done</option>
-          <option value="completed_with_errors">completed_with_errors</option>
-          <option value="running">running</option>
-          <option value="queued">queued</option>
-          <option value="failed">failed</option>
-        </select>
-        <button
-          onClick={() => {
-            setPage(0);
-            load();
-          }}
-          className="px-3 py-2 rounded border border-[var(--border)] text-xs hover:bg-[var(--surface-elevated)]"
-        >
-          Search
+    <div>
+      <h1>History (GET /benchmark/history)</h1>
+      <form onSubmit={handleSubmit} style={{ display: "flex", gap: "0.75rem", alignItems: "end", flexWrap: "wrap" }}>
+        <label style={{ margin: 0 }}>
+          Search Prompt
+          <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} disabled={loading} />
+        </label>
+        <label style={{ margin: 0 }}>
+          Status
+          <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} disabled={loading}>
+            <option value="">all</option>
+            <option value="done">done</option>
+            <option value="queued">queued</option>
+            <option value="running">running</option>
+            <option value="failed">failed</option>
+            <option value="completed_with_errors">completed_with_errors</option>
+          </select>
+        </label>
+        <label style={{ margin: 0 }}>
+          Limit
+          <input type="number" min={1} max={100} value={limit} onChange={(e) => setLimit(Number(e.target.value))} disabled={loading} />
+        </label>
+        <button type="submit" disabled={loading}>
+          {loading ? "Loading..." : "Fetch"}
         </button>
-      </div>
+        <button type="button" className="secondary outline" onClick={handleReset} disabled={loading}>
+          Reset
+        </button>
+      </form>
 
-      <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-x-auto">
-        {items.length === 0 ? (
-          <div className="py-10 text-center text-sm text-[var(--text-muted)]">No benchmark records found.</div>
-        ) : (
-          <table className="w-full text-xs text-left border-collapse">
+      <RequestMetaBar meta={meta} resultCount={jobs.length} />
+      <ErrorBanner error={error} />
+
+      {loading && jobs.length === 0 ? (
+        <p>Loading...</p>
+      ) : jobs.length === 0 ? (
+        <p>No results returned.</p>
+      ) : (
+        <div style={{ overflowX: "auto" }}>
+          <table>
             <thead>
-              <tr className="border-b border-[var(--border)] text-[var(--text-muted)]">
-                <th className="py-2 pr-3">Prompt</th>
-                <th className="py-2 px-2">Category</th>
-                <th className="py-2 px-2">Models</th>
-                <th className="py-2 px-2">Status</th>
-                <th className="py-2 px-2">Avg Score</th>
-                <th className="py-2 px-2">Created</th>
-                <th className="py-2 pl-2 text-right">Actions</th>
+              <tr>
+                <th style={TABLE_CELL}>Job ID</th>
+                <th style={TABLE_CELL}>Status</th>
+                <th style={TABLE_CELL}>Category</th>
+                <th style={TABLE_CELL}>Models</th>
+                <th style={TABLE_CELL}>Avg Score</th>
+                <th style={TABLE_CELL}>Created</th>
+                <th style={TABLE_CELL}>Action</th>
               </tr>
             </thead>
             <tbody>
-              {items.map((row) => (
-                <tr key={row.job_id} className="border-b border-[var(--border)]/50">
-                  <td className="py-2.5 pr-3 max-w-xs truncate">{row.prompt}</td>
-                  <td className="py-2.5 px-2 font-mono text-[var(--text-muted)]">{row.category}</td>
-                  <td className="py-2.5 px-2 font-mono">{row.models?.length ?? 0}</td>
-                  <td className="py-2.5 px-2 font-mono">{row.status}</td>
-                  <td className="py-2.5 px-2 font-mono">{row.avg_score ?? "—"}</td>
-                  <td className="py-2.5 px-2 text-[var(--text-muted)]">
-                    {new Date(row.created_at).toLocaleString()}
-                  </td>
-                  <td className="py-2.5 pl-2 text-right">
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        onClick={() => inspect(row.job_id)}
-                        className="p-1.5 rounded border border-[var(--border)] hover:bg-[var(--surface-elevated)]"
-                        title="Inspect"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                      </button>
-                      {!demoMode && (
-                        <>
-                          <a
-                            href={`${API_BASE}/benchmark/${row.job_id}/export?format=csv`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="p-1.5 rounded border border-[var(--border)] hover:bg-[var(--surface-elevated)]"
-                            title="Export CSV"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                          </a>
-                          <button
-                            onClick={() => handleDelete(row.job_id)}
-                            className="p-1.5 rounded border border-[var(--border)] hover:bg-red-500/10 text-red-400"
-                            title="Delete"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </>
-                      )}
-                    </div>
+              {jobs.map((j) => (
+                <tr key={j.job_id}>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{j.job_id.slice(0, 8)}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{j.status}</td>
+                  <td style={TABLE_CELL}>{j.category}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{(j.models || []).join(", ")}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{j.avg_score ?? "-"}</td>
+                  <td style={{ ...TABLE_CELL, ...MONO }}>{j.created_at}</td>
+                  <td style={TABLE_CELL}>
+                    <button type="button" className="secondary outline" onClick={() => fetchJobDetail(j.job_id)} disabled={loading}>
+                      Fetch
+                    </button>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-        )}
-
-        {total > limit && (
-          <div className="flex items-center justify-between pt-3 text-xs text-[var(--text-muted)]">
-            <span>
-              Showing {page * limit + 1}–{Math.min((page + 1) * limit, total)} of {total}
-            </span>
-            <div className="flex gap-2">
-              <button
-                disabled={page === 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                className="px-2.5 py-1 rounded border border-[var(--border)] disabled:opacity-40"
-              >
-                Previous
-              </button>
-              <button
-                disabled={(page + 1) * limit >= total}
-                onClick={() => setPage((p) => p + 1)}
-                className="px-2.5 py-1 rounded border border-[var(--border)] disabled:opacity-40"
-              >
-                Next
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {selectedJob && (
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold font-mono">Job {selectedJob.job_id}</h2>
-            <button onClick={() => setSelectedJob(null)} className="text-xs text-[var(--text-muted)] hover:underline">
-              Close
-            </button>
-          </div>
-          <p className="text-xs text-[var(--text-muted)]">{selectedJob.prompt}</p>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {selectedJob.results.map((r) => (
-              <div key={r.model} className="p-3 rounded border border-[var(--border)] bg-[var(--bg)] space-y-1 text-xs">
-                <div className="flex justify-between font-mono font-semibold">
-                  <span>{r.model}</span>
-                  <span>Score: {r.scores?.total ?? "—"} · {r.latency_ms ?? "—"}ms</span>
-                </div>
-                <pre className="whitespace-pre-wrap font-sans max-h-40 overflow-y-auto text-[var(--text-muted)]">
-                  {r.response}
-                </pre>
-              </div>
-            ))}
-          </div>
-        </div>
+        <section style={{ marginTop: "1rem" }}>
+          <h2>Job Detail</h2>
+          <KeyValueList
+            items={[
+              { label: "job_id", value: selectedJob.job_id, mono: true },
+              { label: "status", value: selectedJob.status, mono: true },
+              { label: "prompt", value: selectedJob.prompt },
+              { label: "winner", value: selectedJob.winner ?? "null", mono: true },
+              { label: "fastest_model", value: selectedJob.fastest_model ?? "null", mono: true },
+            ]}
+          />
+          <JsonResponseView data={selectedJob} />
+        </section>
       )}
     </div>
   );

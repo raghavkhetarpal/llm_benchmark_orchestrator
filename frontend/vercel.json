@@ -1,0 +1,12 @@
+{
+  "framework": "nextjs",
+  "buildCommand": "npm run build",
+  "env": {
+    "NEXT_PUBLIC_DEMO_ONLY": "true"
+  },
+  "build": {
+    "env": {
+      "NEXT_PUBLIC_DEMO_ONLY": "true"
+    }
+  }
+}

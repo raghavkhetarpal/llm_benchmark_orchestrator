@@ -1,206 +1,228 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { GitCompare, Loader2, Play } from "lucide-react";
-import { apiFetch } from "@/lib/api";
-import { useAppContext } from "@/lib/app-context";
+import { ApiError, ApiResponseMeta, apiRequest } from "@/lib/api";
+import {
+  ErrorBanner,
+  JsonResponseView,
+  KeyValueList,
+  MONO,
+  RequestMetaBar,
+  TABLE_CELL,
+} from "@/components/UiPrimitives";
 import type { JobStatusResponse, ModelSpec } from "@/lib/types";
 
 export default function AbTestingPage() {
-  const { demoMode } = useAppContext();
   const [models, setModels] = useState<ModelSpec[]>([]);
-  const [selectedModels, setSelectedModels] = useState<string[]>(["qwen/qwen3.8-27b", "gemini-3.5-flash-lite"]);
-  const [promptA, setPromptA] = useState("Explain eventual consistency in distributed databases.");
-  const [promptB, setPromptB] = useState(
-    "You are a staff distributed systems engineer. Explain eventual consistency in 3 crisp bullet points with a concrete Redis/Postgres example."
-  );
+  const [selectedModels, setSelectedModels] = useState<string[]>([]);
+  const [promptA, setPromptA] = useState("Explain Redis Streams XAUTOCLAIM in 2 sentences.");
+  const [promptB, setPromptB] = useState("Describe how Redis Streams XAUTOCLAIM recovers crashed worker messages. Limit to 2 sentences.");
+  const [category, setCategory] = useState("general");
+  const [priority, setPriority] = useState(5);
+  const [temperature, setTemperature] = useState("0");
+  const [maxTokens, setMaxTokens] = useState(128);
+
   const [jobA, setJobA] = useState<JobStatusResponse | null>(null);
   const [jobB, setJobB] = useState<JobStatusResponse | null>(null);
-  const [running, setRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [comparisonId, setComparisonId] = useState<string | null>(null);
+  const [meta, setMeta] = useState<ApiResponseMeta | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
 
   useEffect(() => {
-    apiFetch<{ models: ModelSpec[] }>("/models")
-      .then((res) => setModels(res.models.filter((m) => m.selectable)))
-      .catch(() => {});
+    apiRequest<{ models: ModelSpec[] }>("/models")
+      .then(({ data }) => {
+        const freeSelectable = (data.models || []).filter(
+          (m) => m.free_tier && !m.requires_billing && m.selectable && m.credentials_configured
+        );
+        setModels(freeSelectable);
+        if (freeSelectable.length > 0) setSelectedModels([freeSelectable[0].model_id]);
+      })
+      .catch((err) => setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err))));
   }, []);
 
   useEffect(() => {
-    if (!jobA || !jobB || demoMode) return;
-    const terminal = (s: string) => ["done", "failed", "completed_with_errors", "cancelled"].includes(s);
-    if (terminal(jobA.status) && terminal(jobB.status)) return;
+    if (!jobA || !jobB) return;
+    const terminal = new Set(["done", "failed", "completed_with_errors", "cancelled"]);
+    if (terminal.has(jobA.status) && terminal.has(jobB.status)) return;
 
     const timer = setInterval(async () => {
       try {
-        const [a, b] = await Promise.all([
-          apiFetch<JobStatusResponse>(`/benchmark/${jobA.job_id}`),
-          apiFetch<JobStatusResponse>(`/benchmark/${jobB.job_id}`),
+        const [resA, resB] = await Promise.all([
+          apiRequest<JobStatusResponse>(`/benchmark/${jobA.job_id}`),
+          apiRequest<JobStatusResponse>(`/benchmark/${jobB.job_id}`),
         ]);
-        setJobA(a);
-        setJobB(b);
-      } catch {
-        // ignore poll failure
+        setJobA(resA.data);
+        setJobB(resB.data);
+        setMeta(resB.meta);
+      } catch (err) {
+        setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [jobA, jobB, demoMode]);
+  }, [jobA, jobB]);
 
-  const runCompare = async () => {
+  const toggleModel = (id: string) => {
+    setSelectedModels((prev) =>
+      prev.includes(id) ? prev.filter((m) => m !== id) : prev.length < 6 ? [...prev, id] : prev
+    );
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selectedModels.length === 0) return;
+    setLoading(true);
     setError(null);
-    setRunning(true);
     try {
-      if (demoMode) {
-        const demoRes = await apiFetch<{ jobs: JobStatusResponse[] }>("/demo/jobs");
-        setJobA(demoRes.jobs[0]);
-        setJobB(demoRes.jobs[1] || demoRes.jobs[0]);
-      } else {
-        const cmp = await apiFetch<{ comparison_id: string; job_id_a: string; job_id_b: string }>(
-          "/benchmark/compare",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              prompt_a: promptA,
-              prompt_b: promptB,
-              models: selectedModels,
-              priority: 2,
-            }),
-          }
-        );
-        const [a, b] = await Promise.all([
-          apiFetch<JobStatusResponse>(`/benchmark/${cmp.job_id_a}`),
-          apiFetch<JobStatusResponse>(`/benchmark/${cmp.job_id_b}`),
-        ]);
-        setJobA(a);
-        setJobB(b);
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to run comparison");
+      const res = await apiRequest<{ comparison_id: string; job_id_a: string; job_id_b: string }>(
+        "/benchmark/compare",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            prompt_a: promptA.trim(),
+            prompt_b: promptB.trim(),
+            models: selectedModels,
+            category,
+            priority,
+            temperature: temperature === "" ? null : Number(temperature),
+            max_tokens: maxTokens,
+          }),
+        }
+      );
+      setComparisonId(res.data.comparison_id);
+      setMeta(res.meta);
+      const [resA, resB] = await Promise.all([
+        apiRequest<JobStatusResponse>(`/benchmark/${res.data.job_id_a}`),
+        apiRequest<JobStatusResponse>(`/benchmark/${res.data.job_id_b}`),
+      ]);
+      setJobA(resA.data);
+      setJobB(resB.data);
+    } catch (err) {
+      setError(err instanceof ApiError ? err : new ApiError(String(err), 0, 0, String(err)));
     } finally {
-      setRunning(false);
+      setLoading(false);
     }
   };
 
+  const handleReset = () => {
+    setPromptA("Explain Redis Streams XAUTOCLAIM in 2 sentences.");
+    setPromptB("Describe how Redis Streams XAUTOCLAIM recovers crashed worker messages. Limit to 2 sentences.");
+    setCategory("general");
+    setPriority(5);
+    setTemperature("0");
+    setMaxTokens(128);
+    setJobA(null);
+    setJobB(null);
+    setComparisonId(null);
+    setMeta(null);
+    setError(null);
+  };
+
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">Prompt A/B Testing</h1>
-        <p className="text-sm text-[var(--text-muted)]">
-          Compare a baseline prompt against a candidate prompt across identical models. Single-prompt comparisons are directional, not statistically conclusive.
-        </p>
-      </div>
-
-      {error && (
-        <div className="p-3 rounded-md border border-red-500/40 bg-red-500/10 text-red-400 text-sm">
-          {error}
+    <div>
+      <h1>Prompt A/B Testing (POST /benchmark/compare)</h1>
+      <form onSubmit={handleSubmit}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+          <label>
+            Prompt A
+            <textarea rows={3} value={promptA} onChange={(e) => setPromptA(e.target.value)} required disabled={loading} />
+          </label>
+          <label>
+            Prompt B
+            <textarea rows={3} value={promptB} onChange={(e) => setPromptB(e.target.value)} required disabled={loading} />
+          </label>
         </div>
-      )}
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-2">
-          <label className="text-xs font-medium text-[var(--text-muted)]">Prompt A (Baseline)</label>
-          <textarea
-            rows={4}
-            value={promptA}
-            onChange={(e) => setPromptA(e.target.value)}
-            className="w-full rounded border border-[var(--border)] bg-[var(--bg)] p-2.5 text-sm"
+        <fieldset>
+          <legend>Selectable Free-Tier Models</legend>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: "0.35rem" }}>
+            {models.map((m) => (
+              <label key={m.model_id} style={{ display: "flex", alignItems: "center", gap: "0.4rem", margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={selectedModels.includes(m.model_id)}
+                  onChange={() => toggleModel(m.model_id)}
+                  disabled={loading}
+                />
+                <span style={MONO}>{m.model_id}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "0.75rem" }}>
+          <label>
+            Category
+            <input type="text" value={category} onChange={(e) => setCategory(e.target.value)} disabled={loading} />
+          </label>
+          <label>
+            Priority (1-10)
+            <input type="number" min={1} max={10} value={priority} onChange={(e) => setPriority(Number(e.target.value))} disabled={loading} />
+          </label>
+          <label>
+            Temperature
+            <input type="number" min={0} max={2} step={0.1} value={temperature} onChange={(e) => setTemperature(e.target.value)} disabled={loading} />
+          </label>
+          <label>
+            Max Tokens
+            <input type="number" min={32} max={2048} value={maxTokens} onChange={(e) => setMaxTokens(Number(e.target.value))} disabled={loading} />
+          </label>
+        </div>
+
+        <div style={{ display: "flex", gap: "0.75rem" }}>
+          <button type="submit" disabled={loading || selectedModels.length === 0}>
+            {loading ? "Loading..." : "Submit"}
+          </button>
+          <button type="button" className="secondary outline" onClick={handleReset} disabled={loading}>
+            Reset
+          </button>
+        </div>
+      </form>
+
+      <RequestMetaBar meta={meta} resultCount={jobA && jobB ? jobA.results.length + jobB.results.length : null} />
+      <ErrorBanner error={error} />
+
+      {comparisonId && jobA && jobB && (
+        <section>
+          <h2>Comparison Result</h2>
+          <KeyValueList
+            items={[
+              { label: "comparison_id", value: comparisonId, mono: true },
+              { label: "job_id_a", value: `${jobA.job_id} (${jobA.status})`, mono: true },
+              { label: "job_id_b", value: `${jobB.job_id} (${jobB.status})`, mono: true },
+            ]}
           />
-        </div>
-        <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-2">
-          <label className="text-xs font-medium text-[var(--text-muted)]">Prompt B (Candidate)</label>
-          <textarea
-            rows={4}
-            value={promptB}
-            onChange={(e) => setPromptB(e.target.value)}
-            className="w-full rounded border border-[var(--border)] bg-[var(--bg)] p-2.5 text-sm"
-          />
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-        <div className="flex flex-wrap gap-1.5">
-          {models.map((m) => {
-            const active = selectedModels.includes(m.model_id);
-            return (
-              <button
-                key={m.model_id}
-                onClick={() =>
-                  setSelectedModels((prev) =>
-                    prev.includes(m.model_id) ? prev.filter((x) => x !== m.model_id) : [...prev, m.model_id]
-                  )
-                }
-                className={`px-2.5 py-1 rounded text-xs font-mono border ${
-                  active ? "border-[var(--accent)] bg-[var(--accent-muted)] text-[var(--accent)]" : "border-[var(--border)]"
-                }`}
-              >
-                {m.model_id}
-              </button>
-            );
-          })}
-        </div>
-        <button
-          onClick={runCompare}
-          disabled={running || selectedModels.length === 0}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium bg-[var(--accent)] text-white hover:opacity-90 disabled:opacity-50"
-        >
-          {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-          <span>Compare Prompts</span>
-        </button>
-      </div>
-
-      {jobA && jobB && (
-        <div className="space-y-3">
-          {jobA.results.map((ra) => {
-            const rb = jobB.results.find((r) => r.model === ra.model);
-            const scoreA = ra.scores?.total ?? null;
-            const scoreB = rb?.scores?.total ?? null;
-            const delta = scoreA !== null && scoreB !== null ? Number((scoreB - scoreA).toFixed(2)) : null;
-
-            return (
-              <div key={ra.model} className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <GitCompare className="h-4 w-4 text-[var(--accent)]" />
-                    <span className="font-mono text-sm font-semibold">{ra.model}</span>
-                  </div>
-                  {delta !== null && (
-                    <span
-                      className={`text-xs font-mono px-2 py-0.5 rounded border ${
-                        delta > 0
-                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                          : delta < 0
-                          ? "border-red-500/30 bg-red-500/10 text-red-400"
-                          : "border-[var(--border)]"
-                      }`}
-                    >
-                      Δ Score (B - A): {delta > 0 ? `+${delta}` : delta}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                  <div className="p-3 rounded border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                    <div className="flex justify-between text-[var(--text-muted)] font-mono">
-                      <span>Baseline (A)</span>
-                      <span>
-                        Score: {scoreA ?? "—"} · {ra.latency_ms ?? "—"}ms · {ra.tokens_used ?? "—"} tok
-                      </span>
-                    </div>
-                    <pre className="whitespace-pre-wrap font-sans max-h-48 overflow-y-auto">{ra.response || "—"}</pre>
-                  </div>
-                  <div className="p-3 rounded border border-[var(--border)] bg-[var(--bg)] space-y-1.5">
-                    <div className="flex justify-between text-[var(--text-muted)] font-mono">
-                      <span>Candidate (B)</span>
-                      <span>
-                        Score: {scoreB ?? "—"} · {rb?.latency_ms ?? "—"}ms · {rb?.tokens_used ?? "—"} tok
-                      </span>
-                    </div>
-                    <pre className="whitespace-pre-wrap font-sans max-h-48 overflow-y-auto">{rb?.response || "—"}</pre>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
+          <div style={{ overflowX: "auto", marginTop: "1rem" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th style={TABLE_CELL}>Variant</th>
+                  <th style={TABLE_CELL}>Model</th>
+                  <th style={TABLE_CELL}>Latency (ms)</th>
+                  <th style={TABLE_CELL}>Tokens</th>
+                  <th style={TABLE_CELL}>Score</th>
+                  <th style={TABLE_CELL}>Response</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[
+                  ...jobA.results.map((r) => ({ variant: "A", r })),
+                  ...jobB.results.map((r) => ({ variant: "B", r })),
+                ].map(({ variant, r }) => (
+                  <tr key={`${variant}-${r.model}`}>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{variant}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{r.model}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{r.latency_ms ?? "-"}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{r.tokens_used ?? "-"}</td>
+                    <td style={{ ...TABLE_CELL, ...MONO }}>{r.scores?.total ?? "-"}</td>
+                    <td style={TABLE_CELL}>{r.response ?? r.error_message ?? "-"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <JsonResponseView data={{ comparison_id: comparisonId, jobA, jobB }} />
+        </section>
       )}
     </div>
   );

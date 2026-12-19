@@ -18,11 +18,11 @@ import {
 } from "recharts";
 import type { JobResult } from "@/lib/types";
 
-const COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#a855f7", "#ec4899", "#06b6d4"];
+const COLORS = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#db2777"];
 
 function shortModelName(name: string): string {
   const clean = name.replace(":free", "").split("/").pop() || name;
-  return clean.length > 18 ? clean.slice(0, 17) + "…" : clean;
+  return clean.length > 18 ? clean.slice(0, 17) + "..." : clean;
 }
 
 export function EvaluationCharts({ results }: { results: JobResult[] }) {
@@ -42,24 +42,28 @@ export function EvaluationCharts({ results }: { results: JobResult[] }) {
 
   const barData = scored.map((r) => ({
     model: shortModelName(r.model),
-    fullModel: r.model,
     total: r.scores?.total ?? 0,
     latency_s: r.latency_ms ? Number((r.latency_ms / 1000).toFixed(2)) : 0,
   }));
 
+  const boxStyle: React.CSSProperties = {
+    border: "1px solid var(--pico-muted-border-color, #d4d4d8)",
+    padding: "0.75rem",
+  };
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-        <h3 className="text-sm font-medium mb-1">5-Dimension Rubric Comparison</h3>
-        <p className="text-xs text-[var(--text-muted)] mb-3">
-          LLM-as-a-judge estimates (1–10 scale) across accuracy, relevance, coherence, safety, conciseness.
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: "1rem", margin: "1rem 0" }}>
+      <div style={boxStyle}>
+        <h3 style={{ fontSize: "0.95rem", marginBottom: "0.25rem" }}>5-Dimension Rubric Comparison</h3>
+        <p style={{ fontSize: "0.8rem", marginBottom: "0.5rem" }}>
+          Fixed Groq judge (openai/gpt-oss-120b) scores on a 1-10 scale.
         </p>
-        <div className="h-64">
+        <div style={{ width: "100%", height: "240px" }}>
           <ResponsiveContainer width="100%" height="100%">
             <RadarChart data={radarData}>
-              <PolarGrid stroke="#27272a" />
-              <PolarAngleAxis dataKey="dimension" tick={{ fill: "#a1a1aa", fontSize: 11 }} />
-              <PolarRadiusAxis domain={[0, 10]} tick={{ fill: "#71717a", fontSize: 10 }} />
+              <PolarGrid />
+              <PolarAngleAxis dataKey="dimension" tick={{ fontSize: 11 }} />
+              <PolarRadiusAxis domain={[0, 10]} tick={{ fontSize: 10 }} />
               {scored.map((r, idx) => (
                 <Radar
                   key={r.model}
@@ -77,22 +81,22 @@ export function EvaluationCharts({ results }: { results: JobResult[] }) {
         </div>
       </div>
 
-      <div className="p-4 rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-        <h3 className="text-sm font-medium mb-1">Quality Score (1–10) &amp; Latency (s)</h3>
-        <p className="text-xs text-[var(--text-muted)] mb-3">
-          Composite judge score (left) compared alongside end-to-end response time in seconds (right).
+      <div style={boxStyle}>
+        <h3 style={{ fontSize: "0.95rem", marginBottom: "0.25rem" }}>Quality Score (1-10) &amp; Latency (s)</h3>
+        <p style={{ fontSize: "0.8rem", marginBottom: "0.5rem" }}>
+          Composite rubric score compared alongside end-to-end latency in seconds.
         </p>
-        <div className="h-64">
+        <div style={{ width: "100%", height: "240px" }}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={barData} margin={{ top: 8, right: 12, left: 0, bottom: 8 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
-              <XAxis dataKey="model" interval={0} tick={{ fill: "#a1a1aa", fontSize: 10 }} />
-              <YAxis yAxisId="left" domain={[0, 10]} tick={{ fill: "#a1a1aa", fontSize: 11 }} />
-              <YAxis yAxisId="right" orientation="right" tick={{ fill: "#10b981", fontSize: 11 }} />
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="model" interval={0} tick={{ fontSize: 10 }} />
+              <YAxis yAxisId="left" domain={[0, 10]} tick={{ fontSize: 11 }} />
+              <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
               <Tooltip />
               <Legend wrapperStyle={{ fontSize: 11 }} />
-              <Bar yAxisId="left" dataKey="total" name="Quality (1-10)" fill="#3b82f6" radius={[4, 4, 0, 0]} />
-              <Bar yAxisId="right" dataKey="latency_s" name="Latency (s)" fill="#10b981" radius={[4, 4, 0, 0]} />
+              <Bar yAxisId="left" dataKey="total" name="Quality (1-10)" fill="#2563eb" />
+              <Bar yAxisId="right" dataKey="latency_s" name="Latency (s)" fill="#059669" />
             </BarChart>
           </ResponsiveContainer>
         </div>
