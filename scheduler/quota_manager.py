@@ -77,6 +77,15 @@ return {"ok", tostring(rpm_used + 1), tostring(tpm_used + est_tokens), tostring(
 """
 
 
+def estimate_token_reservation(prompt: str, max_tokens: int) -> int:
+    """Return the conservative TPM reservation used before provider dispatch.
+
+    This character-count heuristic is not tokenizer output. Benchmarks should
+    call this helper so the reported reservation matches the scheduler.
+    """
+    return max(64, len(str(prompt)) // 4 + int(max_tokens or 1024))
+
+
 def _quota_prefix() -> str:
     base = os.getenv("REDIS_STREAM_PREFIX", "orchestrator:stream").strip() or "orchestrator:stream"
     return f"{base}:quota"
@@ -242,7 +251,13 @@ class QuotaManager:
             self._throttles[provider] += 1
             return False, reason
         except Exception:
-            # Fallback to in-memory if Redis is unavailable
+            backend = os.getenv("JOB_QUEUE_BACKEND", "redis_streams").strip().lower()
+            if backend == "redis_streams":
+                # Fail closed in distributed mode: never fall back to per-process
+                # counters that would let multiple workers exceed shared limits.
+                self._throttles[provider] += 1
+                return False, "quota_backend_unavailable"
+            # Single-process memory mode fallback
             ok, reason = self.can_dispatch(model_id)
             if ok:
                 self.record_dispatch(model_id, estimated_tokens=estimated_tokens)

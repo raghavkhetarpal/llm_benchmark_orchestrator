@@ -4,12 +4,13 @@ searching, and exporting benchmark jobs.
 """
 
 import csv
+from datetime import datetime, timezone
 import io
 import os
 from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from api.schemas import (
@@ -64,22 +65,14 @@ async def get_benchmark_history(
 
 
 @router.post("/run", response_model=JobSubmitResponse, status_code=202)
-async def submit_job(job: BenchmarkJob, heap_queue=Depends(get_heap_queue)):
+async def submit_job(
+    job: BenchmarkJob,
+    heap_queue=Depends(get_heap_queue),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     _validate_models(job.models)
     job_id = uuid.uuid4()
-
-    inserted = await postgres.insert_job(
-        job_id=job_id,
-        prompt=job.prompt,
-        models=job.models,
-        rubric=job.rubric.model_dump() if job.rubric else None,
-        priority=job.priority,
-        category=job.category,
-        reference_answer=job.reference_answer,
-        deterministic_check=job.deterministic_check,
-        temperature=job.temperature,
-        max_tokens=job.max_tokens,
-    )
+    now_utc = datetime.now(timezone.utc)
 
     job_dict = {
         "job_id": str(job_id),
@@ -95,36 +88,66 @@ async def submit_job(job: BenchmarkJob, heap_queue=Depends(get_heap_queue)):
         "max_tokens": job.max_tokens,
         "retry_count": 0,
     }
-    await emit_lifecycle_event("Submitted", str(job_id), detail=f"{len(job.models)} model(s)")
-    await enqueue_job_units(heap_queue, job_dict)
-
-    return JobSubmitResponse(
+    resp_obj = JobSubmitResponse(
         job_id=str(job_id),
-        status=inserted["status"],
-        queued_at=inserted["created_at"],
+        status="queued",
+        queued_at=now_utc,
         estimated_workers=len(job.models),
     )
+    try:
+        batch_res = await postgres.insert_jobs_with_outbox_batch(
+            jobs_spec=[{
+                "job_id": job_id,
+                "prompt": job.prompt,
+                "models": job.models,
+                "outbox_payload": job_dict,
+                "rubric": job.rubric.model_dump() if job.rubric else None,
+                "priority": job.priority,
+                "category": job.category,
+                "reference_answer": job.reference_answer,
+                "deterministic_check": job.deterministic_check,
+                "temperature": job.temperature,
+                "max_tokens": job.max_tokens,
+            }],
+            idempotency_key=idempotency_key,
+            idempotency_endpoint="/benchmark/run",
+            idempotency_response=resp_obj.model_dump(mode="json"),
+            idempotency_request_hash=postgres.compute_request_hash(job.model_dump(mode="json")),
+        )
+    except postgres.IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if batch_res.get("deduplicated"):
+        return JobSubmitResponse(**batch_res["response"])
+
+    await emit_lifecycle_event("Submitted", str(job_id), detail=f"{len(job.models)} model(s)")
+    try:
+        await enqueue_job_units(heap_queue, job_dict)
+        await postgres.mark_outbox_dispatched(job_id)
+    except Exception as exc:
+        try:
+            await postgres.record_outbox_error(job_id, str(exc))
+        except Exception:
+            pass
+        raise
+
+    return resp_obj
 
 
 @router.post("/compare", response_model=CompareResponse, status_code=202)
-async def submit_compare(req: CompareRequest, heap_queue=Depends(get_heap_queue)):
+async def submit_compare(
+    req: CompareRequest,
+    heap_queue=Depends(get_heap_queue),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     _validate_models(req.models)
     comparison_id = f"cmp-{uuid.uuid4().hex[:6]}"
     job_id_a = uuid.uuid4()
     job_id_b = uuid.uuid4()
 
+    jobs_spec = []
+    job_dicts = []
     for jid, prompt_text in ((job_id_a, req.prompt_a), (job_id_b, req.prompt_b)):
-        await postgres.insert_job(
-            job_id=jid,
-            prompt=prompt_text,
-            models=req.models,
-            priority=req.priority,
-            comparison_id=comparison_id,
-            category=req.category,
-            temperature=req.temperature,
-            max_tokens=req.max_tokens,
-        )
-        job_dict = {
+        jd = {
             "job_id": str(jid),
             "comparison_id": comparison_id,
             "prompt": prompt_text,
@@ -136,15 +159,51 @@ async def submit_compare(req: CompareRequest, heap_queue=Depends(get_heap_queue)
             "max_tokens": req.max_tokens,
             "retry_count": 0,
         }
-        await emit_lifecycle_event("Submitted", str(jid), detail=f"compare={comparison_id}")
-        await enqueue_job_units(heap_queue, job_dict)
+        job_dicts.append((jid, jd))
+        jobs_spec.append({
+            "job_id": jid,
+            "prompt": prompt_text,
+            "models": req.models,
+            "outbox_payload": jd,
+            "priority": req.priority,
+            "comparison_id": comparison_id,
+            "category": req.category,
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+        })
 
-    return CompareResponse(
+    resp_obj = CompareResponse(
         comparison_id=comparison_id,
         job_id_a=str(job_id_a),
         job_id_b=str(job_id_b),
         status="queued",
     )
+    try:
+        batch_res = await postgres.insert_jobs_with_outbox_batch(
+            jobs_spec=jobs_spec,
+            idempotency_key=idempotency_key,
+            idempotency_endpoint="/benchmark/compare",
+            idempotency_response=resp_obj.model_dump(mode="json"),
+            idempotency_request_hash=postgres.compute_request_hash(req.model_dump(mode="json")),
+        )
+    except postgres.IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if batch_res.get("deduplicated"):
+        return CompareResponse(**batch_res["response"])
+
+    for jid, jd in job_dicts:
+        await emit_lifecycle_event("Submitted", str(jid), detail=f"compare={comparison_id}")
+        try:
+            await enqueue_job_units(heap_queue, jd)
+            await postgres.mark_outbox_dispatched(jid)
+        except Exception as exc:
+            try:
+                await postgres.record_outbox_error(jid, str(exc))
+            except Exception:
+                pass
+            raise
+
+    return resp_obj
 
 
 @router.get("/{job_id}", response_model=JobStatusResponse)

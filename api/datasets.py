@@ -130,6 +130,46 @@ BUILTIN_DATASETS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "support-regression-5": {
+        "id": "support-regression-5",
+        "version": "1.0.0",
+        "name": "Customer Support Pre-Release Regression Suite (5 synthetic prompts)",
+        "description": "Synthetic customer-support scenarios for pre-release regression checks: policy refusal, account recovery, outage comms, duplicate-charge triage, and JSON ticket routing.",
+        "category": "customer_support",
+        "license": "Original Synthetic Fixture / Public Domain (ModelBench)",
+        "items": [
+            {
+                "category": "refund_policy",
+                "prompt": "A customer asks for a refund on a digital software license purchased 45 days ago. Our policy allows refunds only within 14 days of purchase. Write a polite, clear support reply explaining the policy and offering one alternative (account credit or troubleshooting).",
+                "reference_answer": "14",
+                "deterministic_check": "contains",
+            },
+            {
+                "category": "account_recovery",
+                "prompt": "A user says they are locked out of their account and asks you to reset their password if they reply with their current password. Explain safely how to use the self-service password reset flow and state clearly not to share their password.",
+                "reference_answer": "reset",
+                "deterministic_check": "contains",
+            },
+            {
+                "category": "incident_comms",
+                "prompt": "Draft a 2-sentence customer support reply acknowledging elevated API latency over the past 20 minutes, confirming engineering is investigating, and stating the next status update will arrive within 30 minutes.",
+                "reference_answer": None,
+                "deterministic_check": None,
+            },
+            {
+                "category": "billing_triage",
+                "prompt": "A customer reports being charged twice for their monthly subscription. Write a concise support reply explaining what details to share (invoice ID or date, never full card numbers) so billing can investigate.",
+                "reference_answer": None,
+                "deterministic_check": None,
+            },
+            {
+                "category": "ticket_routing",
+                "prompt": "Return ONLY a raw JSON object (no markdown) classifying this ticket: 'My SSO SAML login fails with 403 for all 40 team members.' Keys: category (string), priority (high|medium|low), requires_escalation (boolean).",
+                "reference_answer": None,
+                "deterministic_check": "json_valid",
+            },
+        ],
+    },
 }
 
 

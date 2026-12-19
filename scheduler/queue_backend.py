@@ -15,6 +15,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from db import postgres
 from scheduler import redis_streams
 from scheduler.dispatcher import emit_lifecycle_event
 
@@ -70,3 +71,23 @@ async def enqueue_job_units(heap_queue: Any, job_dict: dict[str, Any]) -> None:
         str(job_dict["job_id"]),
         detail=f"HeapPriorityQueue ({len(models)} unit(s))",
     )
+
+
+async def relay_pending_outbox(heap_queue: Any = None, limit: int = 20) -> int:
+    """
+    Relay pending transactional outbox entries into the active queue backend.
+    Idempotent: enqueue_units_atomic deduplicates jobs that Redis already accepted
+    before an ambiguous API timeout.
+    """
+    pending = await postgres.get_pending_outbox(limit=limit)
+    relayed = 0
+    for row in pending:
+        jid = row["job_id"]
+        payload = row["payload"]
+        try:
+            await enqueue_job_units(heap_queue, payload)
+            await postgres.mark_outbox_dispatched(jid)
+            relayed += 1
+        except Exception as exc:
+            await postgres.record_outbox_error(jid, str(exc))
+    return relayed

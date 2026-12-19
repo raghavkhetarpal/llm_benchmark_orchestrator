@@ -46,6 +46,8 @@ class GroqWorker(BaseWorker):
             }
             if "temperature" in job and job["temperature"] is not None:
                 kwargs["temperature"] = float(job["temperature"])
+            if "response_format" in job and job["response_format"] is not None:
+                kwargs["response_format"] = job["response_format"]
 
             response, latency_ms = await self._timed_call(
                 client.chat.completions.create,

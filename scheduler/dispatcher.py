@@ -24,9 +24,9 @@ from db import postgres, redis_client, timescale
 from evaluator.judge import LLMJudge
 from evaluator.regression import RegressionDetector
 from scheduler import redis_streams
-from scheduler.fair_queue import WeightedFairQueue
+from scheduler.fair_queue import DeficitRoundRobinScheduler, WeightedFairQueue
 from scheduler.heap_queue import HeapPriorityQueue
-from scheduler.quota_manager import quota_manager
+from scheduler.quota_manager import estimate_token_reservation, quota_manager
 from scheduler.retry import DeadLetterQueue, ExponentialBackoff
 from workers.base_worker import WorkerError
 from workers.metrics import JobMetrics
@@ -97,8 +97,12 @@ class Dispatcher:
         self._in_flight: set[asyncio.Task] = set()
         self._last_refill: float = time.monotonic()
         self._last_reclaim: float = time.monotonic()
+        self._last_outbox_relay: float = time.monotonic()
         self._reclaim_interval_s: float = float(os.getenv("RECLAIM_INTERVAL_S", "15.0"))
+        self._outbox_relay_interval_s: float = float(os.getenv("OUTBOX_RELAY_INTERVAL_S", "5.0"))
         self._max_in_flight: int = int(os.getenv("MAX_IN_FLIGHT_TASKS", "32"))
+        self._scheduling_policy: str = os.getenv("SCHEDULING_POLICY", "drr").strip().lower()
+        self._drr = DeficitRoundRobinScheduler(default_quantum=4.0, max_deficit=16.0)
         self._consumer = redis_streams.default_consumer_name()
         self._backend = os.getenv("JOB_QUEUE_BACKEND", "redis_streams").strip().lower()
         self._crash_hook = None  # Optional async/sync hook(stage, job_id, model) for crash testing
@@ -153,30 +157,39 @@ class Dispatcher:
                     self._last_refill = now
 
                 if self._backend == "redis_streams":
-                    if now - self._last_reclaim >= self._reclaim_interval_s:
+                    if now - self._last_outbox_relay >= self._outbox_relay_interval_s:
+                        self._last_outbox_relay = now
+                        await self._relay_outbox_once()
+
+                    # Enforce bounded admission BEFORE reclaiming stale messages
+                    available_slots = self._max_in_flight - len(self._in_flight) - self._drr.total_queued()
+                    if available_slots > 0 and (now - self._last_reclaim >= self._reclaim_interval_s):
                         self._last_reclaim = now
-                        stale = await redis_streams.reclaim_stale_jobs(self._consumer)
+                        stale = await redis_streams.reclaim_stale_jobs(
+                            self._consumer,
+                            count=min(5, available_slots),
+                        )
                         for stream, msg_id, stale_job in stale:
-                            task = asyncio.create_task(
-                                self._process_stream_unit(stream, msg_id, stale_job)
-                            )
-                            self._in_flight.add(task)
-                            task.add_done_callback(self._in_flight.discard)
+                            self._admit_stream_unit(stream, msg_id, stale_job)
+                        available_slots = self._max_in_flight - len(self._in_flight) - self._drr.total_queued()
 
-                    if len(self._in_flight) >= self._max_in_flight:
-                        await asyncio.sleep(0.05)
-                        continue
+                    if available_slots > 0:
+                        lane_policy = "strict_priority" if self._scheduling_policy == "strict_priority" else "wrr"
+                        block_ms = 5 if self._drr.total_queued() > 0 else 50
+                        item = await redis_streams.read_next_job(
+                            self._consumer,
+                            block_ms=block_ms,
+                            policy=lane_policy,
+                        )
+                        if item is not None:
+                            stream, msg_id, job = item
+                            self._admit_stream_unit(stream, msg_id, job)
 
-                    item = await redis_streams.read_next_job(self._consumer, block_ms=100)
-                    if item is None:
+                    dispatched_any = self._drain_drr_buffer()
+                    if not dispatched_any and self._drr.total_queued() == 0 and available_slots <= 0:
                         await asyncio.sleep(0.05)
-                        continue
-                    stream, msg_id, job = item
-                    task = asyncio.create_task(
-                        self._process_stream_unit(stream, msg_id, job)
-                    )
-                    self._in_flight.add(task)
-                    task.add_done_callback(self._in_flight.discard)
+                    elif not dispatched_any and self._drr.total_queued() == 0:
+                        await asyncio.sleep(0.02)
                 else:
                     try:
                         job = await loop.run_in_executor(
@@ -192,6 +205,65 @@ class Dispatcher:
             except Exception as exc:
                 logger.error("unexpected_error_in_dispatch_loop", error=str(exc))
                 await asyncio.sleep(0.2)
+
+    def _admit_stream_unit(self, stream: str, msg_id: str, job: dict[str, Any]) -> None:
+        if self._scheduling_policy in ("strict_priority", "wrr_fifo"):
+            if len(self._in_flight) >= self._max_in_flight:
+                return
+            task = asyncio.create_task(self._process_stream_unit(stream, msg_id, job))
+            self._in_flight.add(task)
+            task.add_done_callback(self._in_flight.discard)
+            return
+        models = job.get("models") or ["default"]
+        model_key = str(models[0])
+        cost = max(1.0, min(8.0, float(job.get("max_tokens", 1024) or 1024) / 256.0))
+        self._drr.enqueue(model_key, {"stream": stream, "msg_id": msg_id, "job": job}, cost=cost)
+
+    def _drain_drr_buffer(self) -> bool:
+        dispatched = False
+        while len(self._in_flight) < self._max_in_flight and self._drr.total_queued() > 0:
+            res = self._drr.dequeue_next()
+            if res is None:
+                break
+            _key, payload, _cost = res
+            task = asyncio.create_task(
+                self._process_stream_unit(payload["stream"], payload["msg_id"], payload["job"])
+            )
+            self._in_flight.add(task)
+            task.add_done_callback(self._in_flight.discard)
+            dispatched = True
+        return dispatched
+
+    async def _relay_outbox_once(self) -> None:
+        try:
+            pending = await postgres.get_pending_outbox(limit=20)
+            for row in pending:
+                jid = row["job_id"]
+                payload = row["payload"]
+                models = list(payload.get("models") or [])
+                original_models = list(payload.get("original_models") or models)
+                units = []
+                for m in models:
+                    u = copy.deepcopy(payload)
+                    u["models"] = [m]
+                    u["original_models"] = original_models
+                    units.append(u)
+                try:
+                    await redis_streams.enqueue_units_atomic(str(jid), units)
+                    await postgres.mark_outbox_dispatched(jid)
+                except Exception as exc:
+                    await postgres.record_outbox_error(jid, str(exc))
+        except Exception:
+            pass
+
+    async def _claim_heartbeat_loop(self, stream: str, msg_id: str) -> None:
+        vis_ms = int(os.getenv("VISIBILITY_TIMEOUT_MS", "60000"))
+        interval_s = max(0.04, vis_ms / 3000.0)
+        while True:
+            await asyncio.sleep(interval_s)
+            still_owned = await redis_streams.renew_claim_if_owner(stream, msg_id, self._consumer)
+            if not still_owned:
+                break
 
     async def _process_stream_unit(
         self,
@@ -221,6 +293,7 @@ class Dispatcher:
 
         await emit_lifecycle_event("Dispatched", job_id_str, detail=f"{len(models)} model(s)")
 
+        hb_task = asyncio.create_task(self._claim_heartbeat_loop(stream, msg_id))
         try:
             if len(models) == 1:
                 await self._dispatch_single(job, models[0])
@@ -235,6 +308,12 @@ class Dispatcher:
                 error=str(exc),
             )
             return
+        finally:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
 
         self._maybe_crash("after_db_before_ack", job_id_str, models[0])
         await redis_streams.ack_if_owner(stream, msg_id, self._consumer)
@@ -292,7 +371,10 @@ class Dispatcher:
             await self._requeue(requeue_job)
             return
 
-        q_ok, q_reason = await quota_manager.try_acquire_async(model)
+        est_tokens = estimate_token_reservation(
+            str(job.get("prompt", "")), int(job.get("max_tokens", 1024) or 1024)
+        )
+        q_ok, q_reason = await quota_manager.try_acquire_async(model, estimated_tokens=est_tokens)
         if not q_ok:
             if q_reason and q_reason.startswith("daily_quota_exhausted"):
                 await self._handle_terminal_failure(
@@ -323,7 +405,7 @@ class Dispatcher:
             response_text, metrics = await worker_pool.submit(job)
             await redis_streams.increment_provider_response_returned(job_id_str, model)
             self._maybe_crash("after_provider_before_db", job_id_str, model)
-            await quota_manager.record_usage_async(model, metrics.tokens_used)
+            await quota_manager.record_usage_async(model, metrics.tokens_used, estimated_tokens=est_tokens)
 
             await self._persist_and_score(
                 job=job,
@@ -355,18 +437,28 @@ class Dispatcher:
         provider = spec.provider if spec else "unknown"
         category = job.get("category") or "general"
 
-        await emit_lifecycle_event("Evaluating", job_id_str, model=model, detail="Running LLM-as-a-judge")
-        try:
-            rubric_score = await self._judge.score(
-                prompt=job.get("prompt", ""),
-                response=response_text,
-                rubric=job.get("rubric"),
-                reference_answer=job.get("reference_answer"),
-                deterministic_check=job.get("deterministic_check"),
-            )
-        except Exception as exc:
-            logger.error("failed_to_score", job_id=job_id_str, model=model, error=str(exc))
+        is_empty_response = not response_text or not response_text.strip()
+        if is_empty_response:
+            logger.warning("empty_provider_response", job_id=job_id_str, model=model)
+            await emit_lifecycle_event("EmptyResponse", job_id_str, model=model, detail="Skipped judge; marked failed")
             rubric_score = None
+            error_kind: Optional[str] = "empty_response"
+            error_message: Optional[str] = "Provider returned an empty response."
+        else:
+            error_kind = None
+            error_message = None
+            await emit_lifecycle_event("Evaluating", job_id_str, model=model, detail="Running LLM-as-a-judge")
+            try:
+                rubric_score = await self._judge.score(
+                    prompt=job.get("prompt", ""),
+                    response=response_text,
+                    rubric=job.get("rubric"),
+                    reference_answer=job.get("reference_answer"),
+                    deterministic_check=job.get("deterministic_check"),
+                )
+            except Exception as exc:
+                logger.error("failed_to_score", job_id=job_id_str, model=model, error=str(exc))
+                rubric_score = None
 
         try:
             tx_res = await postgres.persist_result_and_score_tx(
@@ -378,6 +470,8 @@ class Dispatcher:
                 tokens_used=metrics.tokens_used,
                 retry_count=job.get("retry_count", 0),
                 provider=provider,
+                error_kind=error_kind,
+                error_message=error_message,
                 served_model=metrics.served_model,
                 score_id=uuid.uuid4() if rubric_score is not None else None,
                 accuracy=rubric_score.accuracy if rubric_score else None,
@@ -475,8 +569,16 @@ class Dispatcher:
             )
 
         retry_count = int(job.get("retry_count", 0))
-        if exc.is_retryable and self._backoff.should_retry(retry_count):
+        if exc.error_kind == "rate_limit":
+            rate_limit_cap = int(os.getenv("RATE_LIMIT_MAX_RETRIES", "1"))
+            can_retry = exc.is_retryable and retry_count < rate_limit_cap and self._backoff.should_retry(retry_count)
+        else:
+            can_retry = exc.is_retryable and self._backoff.should_retry(retry_count)
+
+        if can_retry:
             delay = self._backoff.next_delay(retry_count, retry_after_s=exc.retry_after_s)
+            if exc.error_kind == "rate_limit":
+                delay = max(delay, float(exc.retry_after_s or 5.0))
             await emit_lifecycle_event(
                 "Retrying",
                 str(job.get("job_id", "")),

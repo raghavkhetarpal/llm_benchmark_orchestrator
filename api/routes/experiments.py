@@ -5,9 +5,10 @@ api/routes/experiments.py — Batch benchmark experiment management & dataset va
 import csv
 import io
 import os
+from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from api.datasets import BUILTIN_DATASETS, parse_uploaded_dataset
@@ -42,7 +43,11 @@ async def validate_dataset(req: DatasetValidateRequest):
 
 
 @router.post("", status_code=202)
-async def create_experiment(req: ExperimentCreateRequest, heap_queue=Depends(get_heap_queue)):
+async def create_experiment(
+    req: ExperimentCreateRequest,
+    heap_queue=Depends(get_heap_queue),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+):
     for m in req.models:
         if not is_model_enabled(m):
             raise HTTPException(
@@ -77,31 +82,11 @@ async def create_experiment(req: ExperimentCreateRequest, heap_queue=Depends(get
         )
 
     exp_id = uuid.uuid4()
-    exp = await postgres.create_experiment(
-        experiment_id=exp_id,
-        name=req.name,
-        description=req.description,
-        dataset_name=dataset_name,
-        category=category,
-        models=req.models,
-        total_prompts=len(items),
-    )
-
+    jobs_spec = []
+    job_dicts = []
     for item in items:
         job_id = uuid.uuid4()
-        await postgres.insert_job(
-            job_id=job_id,
-            prompt=item["prompt"],
-            models=req.models,
-            priority=req.priority,
-            experiment_id=exp_id,
-            category=item.get("category") or "general",
-            reference_answer=item.get("reference_answer"),
-            deterministic_check=item.get("deterministic_check"),
-            temperature=req.temperature,
-            max_tokens=req.max_tokens,
-        )
-        job_dict = {
+        jd = {
             "job_id": str(job_id),
             "experiment_id": str(exp_id),
             "prompt": item["prompt"],
@@ -115,10 +100,63 @@ async def create_experiment(req: ExperimentCreateRequest, heap_queue=Depends(get
             "max_tokens": req.max_tokens,
             "retry_count": 0,
         }
-        await emit_lifecycle_event("Submitted", str(job_id), detail=f"exp={req.name}")
-        await enqueue_job_units(heap_queue, job_dict)
+        job_dicts.append((job_id, jd))
+        jobs_spec.append({
+            "job_id": job_id,
+            "prompt": item["prompt"],
+            "models": req.models,
+            "outbox_payload": jd,
+            "priority": req.priority,
+            "experiment_id": exp_id,
+            "category": item.get("category") or "general",
+            "reference_answer": item.get("reference_answer"),
+            "deterministic_check": item.get("deterministic_check"),
+            "temperature": req.temperature,
+            "max_tokens": req.max_tokens,
+        })
 
-    return exp
+    resp_obj = {
+        "experiment_id": str(exp_id),
+        "name": req.name,
+        "status": "queued",
+        "total_prompts": len(items),
+        "total_evaluations": total_evals,
+    }
+    try:
+        batch_res = await postgres.insert_jobs_with_outbox_batch(
+            jobs_spec=jobs_spec,
+            experiment_spec={
+                "experiment_id": exp_id,
+                "name": req.name,
+                "description": req.description,
+                "dataset_name": dataset_name,
+                "category": category,
+                "models": req.models,
+                "total_prompts": len(items),
+            },
+            idempotency_key=idempotency_key,
+            idempotency_endpoint="/experiments",
+            idempotency_response=resp_obj,
+            idempotency_request_hash=postgres.compute_request_hash(req.model_dump(mode="json")),
+        )
+    except postgres.IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if batch_res.get("deduplicated"):
+        return batch_res["response"]
+
+    for job_id, jd in job_dicts:
+        await emit_lifecycle_event("Submitted", str(job_id), detail=f"exp={req.name}")
+        try:
+            await enqueue_job_units(heap_queue, jd)
+            await postgres.mark_outbox_dispatched(job_id)
+        except Exception as exc:
+            try:
+                await postgres.record_outbox_error(job_id, str(exc))
+            except Exception:
+                pass
+            raise
+
+    return resp_obj
 
 
 @router.get("")

@@ -45,6 +45,17 @@ end
 return 0
 """
 
+# Lua script: Atomically reset PEL idle_time to 0 (claim heartbeat) iff `consumer`
+# still owns the message. Prevents visibility-timeout reclaim during long LLM calls.
+_LUA_RENEW_CLAIM_IF_OWNER = """
+local pending = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
+if pending and #pending > 0 and pending[1][2] == ARGV[3] then
+    redis.call("XCLAIM", KEYS[1], ARGV[1], ARGV[3], 0, ARGV[2], "IDLE", 0, "JUSTID")
+    return 1
+end
+return 0
+"""
+
 # Lua script: Atomically enqueue all (stream, payload) units for a logical job
 # iff the dedup key does not already exist. Prevents partial enqueue and
 # makes retries for the same job_id idempotent.
@@ -136,24 +147,51 @@ async def enqueue_units_atomic(
     return {"enqueued": True, "deduplicated": False, "message_ids": [str(x) for x in (res or [])]}
 
 
+# Weighted Round-Robin lane schedule (high:normal:low = 5:3:2) prevents
+# sustained high-priority traffic from starving normal/low lanes.
+_WRR_LANE_SCHEDULE = (0, 0, 1, 0, 2, 0, 1, 0, 1, 2)
+_wrr_cursor = 0
+
+
 async def read_next_job(
     consumer: str,
     block_ms: int = 500,
+    policy: str = "wrr",
 ) -> Optional[tuple[str, str, dict[str, Any]]]:
     """
-    Read next job strictly in priority order: high -> normal -> low.
+    Read next job from Redis Streams.
+    - policy='wrr' (default): Weighted Round-Robin (5:3:2 across high:normal:low)
+      to prevent lower-priority starvation while preserving priority bias.
+    - policy='strict_priority': Strictly high -> normal -> low.
     Returns (stream_name, message_id, job_dict) or None.
     """
+    global _wrr_cursor
     client = await redis_client.get_client()
     streams = get_streams()
-    s_low = streams[2]
-    for stream in streams:
+
+    if policy == "strict_priority":
+        order = streams
+    else:
+        try:
+            cursor_val = int(await client.incr(f"{get_stream_prefix()}:wrr_cursor")) - 1
+        except Exception:
+            cursor_val = _wrr_cursor
+            _wrr_cursor = (_wrr_cursor + 1) % len(_WRR_LANE_SCHEDULE)
+        primary_idx = _WRR_LANE_SCHEDULE[cursor_val % len(_WRR_LANE_SCHEDULE)]
+        order = (
+            streams[primary_idx],
+            streams[(primary_idx + 1) % 3],
+            streams[(primary_idx + 2) % 3],
+        )
+
+    last_stream = order[-1]
+    for stream in order:
         resp = await client.xreadgroup(
             groupname=GROUP_NAME,
             consumername=consumer,
             streams={stream: ">"},
             count=1,
-            block=block_ms if stream == s_low else 10,
+            block=block_ms if stream == last_stream else 5,
         )
         if resp:
             _stream_name, messages = resp[0]
@@ -188,6 +226,19 @@ async def ack_if_owner(stream: str, message_id: str, consumer: str) -> bool:
     return acked
 
 
+async def renew_claim_if_owner(stream: str, message_id: str, consumer: str) -> bool:
+    """
+    Extend the claim lease (reset PEL idle_time to 0) iff `consumer` still owns
+    `message_id`. Returns False if ownership was already lost.
+    """
+    try:
+        client = await redis_client.get_client()
+        res = await client.eval(_LUA_RENEW_CLAIM_IF_OWNER, 1, stream, GROUP_NAME, message_id, consumer)
+        return bool(int(res or 0))
+    except Exception:
+        return False
+
+
 async def reclaim_stale_jobs(
     consumer: str,
     min_idle_ms: Optional[int] = None,
@@ -196,9 +247,14 @@ async def reclaim_stale_jobs(
     """Use XAUTOCLAIM to recover pending jobs from crashed/stalled workers."""
     if min_idle_ms is None:
         min_idle_ms = int(os.getenv("VISIBILITY_TIMEOUT_MS", "60000"))
+    remaining = max(0, int(count))
+    if remaining == 0:
+        return []
     client = await redis_client.get_client()
     reclaimed: list[tuple[str, str, dict[str, Any]]] = []
     for stream in get_streams():
+        if remaining <= 0:
+            break
         try:
             res = await client.xautoclaim(
                 name=stream,
@@ -206,9 +262,13 @@ async def reclaim_stale_jobs(
                 consumername=consumer,
                 min_idle_time=min_idle_ms,
                 start_id="0-0",
-                count=count,
+                count=remaining,
             )
             messages = res[1] if len(res) > 1 else []
+            # `count` is a global caller budget, not a per-stream allowance.
+            # XAUTOCLAIM transfers ownership even when a payload is malformed,
+            # so account for every returned message, not only parsed messages.
+            remaining -= len(messages)
             for msg_id, fields in messages:
                 if fields and "payload" in fields:
                     reclaimed.append((stream, str(msg_id), json.loads(fields["payload"])))

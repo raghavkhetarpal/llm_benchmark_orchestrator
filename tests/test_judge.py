@@ -101,6 +101,55 @@ class TestLLMJudge:
 
     @pytest.mark.asyncio
     @patch("workers.pool.pool_registry", new_callable=dict)
+    async def test_empty_response_is_unscored_without_calling_judge(self, mock_registry):
+        primary = AsyncMock()
+        mock_registry["openai/gpt-oss-120b"] = primary
+
+        judge = LLMJudge(judge_model_id="openai/gpt-oss-120b")
+        score = await judge.score("prompt", "   \n  ")
+        assert score.total is None
+        assert score.judge_model is None
+        assert primary.submit.call_count == 0
+
+    @pytest.mark.asyncio
+    @patch.dict("os.environ", {"JUDGE_STRICT": "true"})
+    @patch("workers.pool.pool_registry", new_callable=dict)
+    async def test_judge_strict_disables_fallback_chain(self, mock_registry):
+        primary = AsyncMock()
+        primary.submit.side_effect = WorkerError("429 rate limit", model="openai/gpt-oss-120b")
+        fallback = AsyncMock()
+        mock_registry["openai/gpt-oss-120b"] = primary
+        mock_registry["qwen/qwen3.8-27b"] = fallback
+
+        judge = LLMJudge()
+        score = await judge.score("prompt", "valid response")
+        assert score.total is None
+        assert fallback.submit.call_count == 0
+
+    @pytest.mark.asyncio
+    @patch("workers.pool.pool_registry", new_callable=dict)
+    async def test_missing_dimension_triggers_bounded_correction_then_fails_cleanly(self, mock_registry):
+        primary = AsyncMock()
+        mock_registry["openai/gpt-oss-120b"] = primary
+        metrics = JobMetrics(latency_ms=50)
+        # Both attempts omit 'safety' -> never invent default, score stays unavailable
+        primary.submit.side_effect = [
+            ('{"accuracy": 8, "relevance": 9, "coherence": 8, "conciseness": 7}', metrics),
+            ('{"accuracy": 8, "relevance": 9, "coherence": 8, "conciseness": 7}', metrics),
+        ]
+
+        judge = LLMJudge(judge_model_id="openai/gpt-oss-120b")
+        score = await judge.score("prompt", "valid response")
+        assert score.total is None
+        assert score.safety is None
+        assert score.rationale is not None and "Missing required key: 'safety'" in score.rationale
+        assert primary.submit.call_count == 2
+        second_job = primary.submit.call_args_list[1].args[0]
+        assert second_job["response_format"] == {"type": "json_object"}
+        assert "CORRECTION REQUIRED" in second_job["prompt"]
+
+    @pytest.mark.asyncio
+    @patch("workers.pool.pool_registry", new_callable=dict)
     async def test_double_failure_fallback(self, mock_registry):
         pool_mock = AsyncMock()
         mock_registry["openai/gpt-oss-120b"] = pool_mock

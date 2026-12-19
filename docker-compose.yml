@@ -39,6 +39,9 @@ services:
       REDIS_URL: redis://redis:6379
       ENABLE_EMBEDDED_WORKER: "false"
       JOB_QUEUE_BACKEND: "redis_streams"
+      JUDGE_STRICT: ${JUDGE_STRICT:-false}
+      JUDGE_CONCURRENCY: ${JUDGE_CONCURRENCY:-2}
+      RATE_LIMIT_MAX_RETRIES: ${RATE_LIMIT_MAX_RETRIES:-1}
     ports:
       - "8000:8000"
     depends_on:
@@ -63,6 +66,9 @@ services:
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-pass}@postgres:5432/${POSTGRES_DB:-orchestrator}
       REDIS_URL: redis://redis:6379
       JOB_QUEUE_BACKEND: "redis_streams"
+      JUDGE_STRICT: ${JUDGE_STRICT:-false}
+      JUDGE_CONCURRENCY: ${JUDGE_CONCURRENCY:-2}
+      RATE_LIMIT_MAX_RETRIES: ${RATE_LIMIT_MAX_RETRIES:-1}
     depends_on:
       postgres:
         condition: service_healthy

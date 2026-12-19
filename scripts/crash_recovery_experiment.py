@@ -32,6 +32,10 @@ import sys
 import time
 import uuid
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from db import postgres, redis_client
 from evaluator.rubric import RubricScore
 from scheduler import redis_streams
@@ -86,7 +90,12 @@ class MockJudge:
         )
 
 
-async def run_worker_process(crash_stage: str, crash_job_id: str, duration_s: float) -> None:
+async def run_worker_process(
+    crash_stage: str,
+    crash_job_id: str,
+    duration_s: float,
+    model_id: str = MOCK_MODEL,
+) -> None:
     _require_isolated_namespace()
     os.environ["POSTGRES_DSN"] = POSTGRES_DSN
     os.environ["REDIS_URL"] = REDIS_URL
@@ -94,30 +103,33 @@ async def run_worker_process(crash_stage: str, crash_job_id: str, duration_s: fl
     os.environ["VISIBILITY_TIMEOUT_MS"] = "300"
     os.environ["RECLAIM_INTERVAL_S"] = "0.2"
 
-    PROVIDER_REGISTRY["mock"] = ProviderSpec(
-        provider="mock",
-        display_name="Mock Provider",
-        credential_env_var="PATH",
-        free_tier=True,
-        requires_billing=False,
-        enabled_by_default=True,
-        docs_url="",
-        default_concurrency=10,
-        rpm_limit=1000,
-    )
-    MODEL_REGISTRY[MOCK_MODEL] = ModelSpec(
-        model_id=MOCK_MODEL,
-        provider="mock",
-        display_name="Mock MillWheel Model",
-        family="mock",
-        availability="active",
-        free_tier=True,
-        requires_billing=False,
-        enabled_by_default=True,
-        concurrency=5,
-        rpm_limit=1000,
-    )
-    pool_registry[MOCK_MODEL] = WorkerPool(FastMockWorker, MOCK_MODEL, concurrency=5)
+    if model_id == MOCK_MODEL:
+        PROVIDER_REGISTRY["mock"] = ProviderSpec(
+            provider="mock",
+            display_name="Mock Provider",
+            credential_env_var="PATH",
+            free_tier=True,
+            requires_billing=False,
+            enabled_by_default=True,
+            docs_url="",
+            default_concurrency=10,
+            rpm_limit=1000,
+        )
+        MODEL_REGISTRY[MOCK_MODEL] = ModelSpec(
+            model_id=MOCK_MODEL,
+            provider="mock",
+            display_name="Mock MillWheel Model",
+            family="mock",
+            availability="active",
+            free_tier=True,
+            requires_billing=False,
+            enabled_by_default=True,
+            concurrency=5,
+            rpm_limit=1000,
+        )
+        pool_registry[MOCK_MODEL] = WorkerPool(FastMockWorker, MOCK_MODEL, concurrency=5)
+    elif model_id not in MODEL_REGISTRY or model_id not in pool_registry:
+        raise RuntimeError(f"Live crash test model is not registered: {model_id}")
     await postgres.create_pool()
     await redis_client.get_client()
     await redis_streams.ensure_groups()
@@ -130,16 +142,28 @@ async def run_worker_process(crash_stage: str, crash_job_id: str, duration_s: fl
             crashed_once = True
             os.kill(os.getpid(), signal.SIGKILL)
 
-    FastMockWorker.in_flight_hook = lambda jid, model: hook("during_provider", jid, model)
+    FastMockWorker.in_flight_hook = (
+        (lambda jid, model: hook("during_provider", jid, model))
+        if model_id == MOCK_MODEL
+        else None
+    )
 
     disp = Dispatcher(
         heap_queue=HeapPriorityQueue(),
-        fair_queue=WeightedFairQueue({MOCK_MODEL: 50}, default_tokens=10),
+        fair_queue=WeightedFairQueue({model_id: 50}, default_tokens=10),
         judge=MockJudge(),  # type: ignore[arg-type]
     )
     disp._crash_hook = hook
     await disp.start()
-    await asyncio.sleep(duration_s)
+    if crash_stage == "none" and crash_job_id != "none":
+        deadline = time.monotonic() + duration_s
+        while time.monotonic() < deadline:
+            row = await postgres.get_job(uuid.UUID(crash_job_id))
+            if row and row.get("status") in ("done", "failed", "completed_with_errors"):
+                break
+            await asyncio.sleep(0.1)
+    else:
+        await asyncio.sleep(duration_s)
     await disp.stop(timeout=5.0)
     await postgres.close_pool()
     await redis_client.close_client()
@@ -240,9 +264,11 @@ async def run_experiment() -> dict:
                 "persisted_result_rows": int(res_cnt),
                 "persisted_score_rows": int(score_cnt),
                 "attempts_recorded_before_invoke": attempts,
-                "provider_calls_started": calls_started,
-                "provider_responses_returned": responses_returned,
-                "repeated_provider_calls": max(0, calls_started - 1),
+            # This experiment uses FastMockWorker: these count mock worker
+            # invocations, not billable or external provider HTTP requests.
+            "mock_worker_invocations_started": calls_started,
+            "mock_worker_responses_returned": responses_returned,
+            "repeated_mock_worker_invocations": max(0, calls_started - 1),
                 "recovery_time_ms": round(completed_at.get(jid, -1.0), 1),
             })
 
@@ -262,10 +288,11 @@ async def run_experiment() -> dict:
             "persisted_result_rows": total_persisted,
             "duplicate_persisted_rows": dup_rows,
             "attempts_recorded_before_invoke": total_attempts,
-            "provider_calls_started": total_calls_started,
-            "provider_responses_returned": total_responses_returned,
-            "repeated_provider_calls": sum(c["repeated_provider_calls"] for c in per_case),
-            "delivery_semantics_observed": "at-least-once external provider execution with idempotent DB persistence and owner-checked XACK",
+            "source_kind": "deterministic_mock_worker_and_mock_judge; no_external_provider_requests",
+            "mock_worker_invocations_started": total_calls_started,
+            "mock_worker_responses_returned": total_responses_returned,
+            "repeated_mock_worker_invocations": sum(c["repeated_mock_worker_invocations"] for c in per_case),
+            "delivery_semantics_observed": "at-least-once worker execution with idempotent DB persistence and owner-checked XACK; external provider semantics are measured only by the opt-in live replay",
             "cases": per_case,
         }
 
@@ -296,8 +323,123 @@ async def run_experiment() -> dict:
         await redis_client.close_client()
 
 
+async def run_live_provider_replay(model_id: str) -> dict:
+    """Run one bounded live inference, crash before DB persistence, then retry once.
+
+    Only free-tier registry models are accepted. The provider response is counted
+    before the injected crash and again on recovery; the judge remains mocked so
+    this experiment spends quota only on the selected inference model.
+    """
+    if os.getenv("ALLOW_LIVE_PROVIDER_CALLS", "false").lower() != "true":
+        raise RuntimeError("Set ALLOW_LIVE_PROVIDER_CALLS=true to opt into live API requests.")
+    spec = MODEL_REGISTRY.get(model_id)
+    if spec is None or model_id not in pool_registry:
+        raise RuntimeError(f"Unknown or unsupported live test model: {model_id}")
+    if not spec.free_tier or spec.requires_billing:
+        raise RuntimeError("Live crash replay only accepts registry models marked free-tier and non-billed.")
+    provider_spec = PROVIDER_REGISTRY.get(spec.provider)
+    if provider_spec is None or not provider_spec.has_credentials():
+        raise RuntimeError(f"No credentials configured for provider '{spec.provider}'.")
+
+    run_id = uuid.uuid4().hex[:8]
+    prefix = f"orchestrator:test_live_crash:{run_id}"
+    os.environ["REDIS_STREAM_PREFIX"] = prefix
+    os.environ["JOB_QUEUE_BACKEND"] = "redis_streams"
+    os.environ["VISIBILITY_TIMEOUT_MS"] = "5000"
+    os.environ["RECLAIM_INTERVAL_S"] = "0.2"
+    await postgres.create_pool()
+    await postgres.run_migrations()
+    client = await redis_client.get_client()
+    await redis_streams.ensure_groups()
+
+    job_id = uuid.uuid4()
+    job_payload = {
+        "job_id": str(job_id),
+        "prompt": "Reply with exactly OK. This is a small reliability test.",
+        "models": [model_id],
+        "original_models": [model_id],
+        "priority": 1,
+        "max_tokens": 8,
+        "retry_count": 0,
+    }
+    try:
+        await postgres.insert_job(
+            job_id,
+            job_payload["prompt"],
+            [model_id],
+            priority=1,
+            max_tokens=8,
+        )
+        await redis_streams.enqueue_units_atomic(str(job_id), [job_payload])
+
+        worker_env = os.environ.copy()
+        first = subprocess.Popen(
+            [sys.executable, __file__, "--worker", "after_provider_before_db", str(job_id), "60", model_id],
+            env=worker_env,
+        )
+        first.wait(timeout=90)
+        if first.returncode != -signal.SIGKILL:
+            raise RuntimeError(
+                "The live provider call did not reach the post-response crash hook; "
+                f"worker exit code was {first.returncode}."
+            )
+
+        recovery = subprocess.Popen(
+            [sys.executable, __file__, "--worker", "none", str(job_id), "60", model_id],
+            env=worker_env,
+        )
+        recovery.wait(timeout=90)
+
+        row = await postgres.get_job(job_id)
+        results = await postgres.get_results_by_job(job_id)
+        attempts = int(await redis_streams.get_provider_attempts(str(job_id), model_id))
+        responses = int(await redis_streams.get_provider_responses_returned(str(job_id), model_id))
+        report = {
+            "experiment_date": datetime.now(timezone.utc).isoformat(),
+            "isolated_stream_prefix": prefix,
+            "model": model_id,
+            "provider": spec.provider,
+            "live_provider_requests_opted_in": True,
+            "max_output_tokens": 8,
+            "crash_stage": "after_provider_before_db",
+            "final_status": row.get("status") if row else "missing",
+            "provider_invocation_attempts_after_quota_admission": attempts,
+            "successful_provider_responses_returned": responses,
+            "persisted_result_rows": len(results),
+            "observed_repeated_successful_responses": max(0, responses - 1),
+            "judge": "mock (no live judge request)",
+        }
+        os.makedirs("docs", exist_ok=True)
+        with open("docs/LIVE_PROVIDER_CRASH_RESULTS.json", "w") as f:
+            json.dump(report, f, indent=2)
+        print(json.dumps(report, indent=2))
+        if row is None or row.get("status") != "done" or len(results) != 1 or responses != 2:
+            raise RuntimeError("Live provider replay did not meet expected recovery/result invariants.")
+        return report
+    finally:
+        try:
+            await postgres.delete_job(job_id)
+        except Exception:
+            pass
+        for stream in redis_streams.get_streams():
+            try:
+                await client.delete(stream)
+            except Exception:
+                pass
+        for kind in ("enqueued", "provider_attempts", "provider_calls_started", "provider_responses_returned"):
+            try:
+                await client.delete(f"{prefix}:{kind}:{job_id}")
+            except Exception:
+                pass
+        await postgres.close_pool()
+        await redis_client.close_client()
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 5 and sys.argv[1] == "--worker":
-        asyncio.run(run_worker_process(sys.argv[2], sys.argv[3], float(sys.argv[4])))
+        model_id = sys.argv[5] if len(sys.argv) >= 6 else MOCK_MODEL
+        asyncio.run(run_worker_process(sys.argv[2], sys.argv[3], float(sys.argv[4]), model_id))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--live":
+        asyncio.run(run_live_provider_replay(sys.argv[2]))
     else:
         asyncio.run(run_experiment())

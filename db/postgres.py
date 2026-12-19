@@ -6,6 +6,7 @@ experiments, job history, aggregate leaderboards, and idempotent writes.
 """
 
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -223,6 +224,256 @@ async def insert_job(
         max_tokens,
     )
     return _row_to_dict(row)
+
+
+async def insert_job_with_outbox(
+    job_id: uuid.UUID,
+    prompt: str,
+    models: list[str],
+    outbox_payload: dict,
+    rubric: Optional[dict] = None,
+    priority: int = 5,
+    experiment_id: Optional[uuid.UUID] = None,
+    comparison_id: Optional[str] = None,
+    category: str = "general",
+    reference_answer: Optional[str] = None,
+    deterministic_check: Optional[str] = None,
+    temperature: Optional[float] = None,
+    max_tokens: int = 1024,
+) -> dict:
+    """Atomically insert the jobs row and its pending job_outbox record in one TX."""
+    pool = await get_pool()
+    rubric_json = json.dumps(rubric) if rubric is not None else None
+    payload_json = json.dumps(outbox_payload, default=str)
+    outbox_id = uuid.uuid4()
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """
+                INSERT INTO jobs (
+                    job_id, prompt, models, rubric, priority, status, created_at,
+                    experiment_id, comparison_id, category, reference_answer,
+                    deterministic_check, temperature, max_tokens
+                )
+                VALUES ($1, $2, $3, $4, $5, 'queued', NOW(), $6, $7, $8, $9, $10, $11, $12)
+                RETURNING job_id, prompt, models, rubric, priority, status, created_at,
+                          experiment_id, comparison_id, category, reference_answer,
+                          deterministic_check, temperature, max_tokens, completed_at
+                """,
+                job_id,
+                prompt,
+                models,
+                rubric_json,
+                priority,
+                experiment_id,
+                comparison_id,
+                category,
+                reference_answer,
+                deterministic_check,
+                temperature,
+                max_tokens,
+            )
+            await conn.execute(
+                """
+                INSERT INTO job_outbox (outbox_id, job_id, payload, status, created_at)
+                VALUES ($1, $2, $3::jsonb, 'pending', NOW())
+                ON CONFLICT (job_id) DO NOTHING
+                """,
+                outbox_id,
+                job_id,
+                payload_json,
+            )
+    return _row_to_dict(row)
+
+
+async def mark_outbox_dispatched(job_id: uuid.UUID) -> None:
+    pool = await get_pool()
+    await pool.execute(
+        """
+        UPDATE job_outbox
+        SET status = 'dispatched', dispatched_at = COALESCE(dispatched_at, NOW()), last_error = NULL
+        WHERE job_id = $1
+        """,
+        job_id,
+    )
+
+
+async def record_outbox_error(job_id: uuid.UUID, error: str) -> None:
+    pool = await get_pool()
+    await pool.execute(
+        """
+        UPDATE job_outbox
+        SET attempts = attempts + 1, last_error = $2
+        WHERE job_id = $1 AND status = 'pending'
+        """,
+        job_id,
+        error[:500],
+    )
+
+
+async def get_pending_outbox(limit: int = 20) -> list[dict]:
+    pool = await get_pool()
+    rows = await pool.fetch(
+        """
+        SELECT outbox_id, job_id, payload, attempts, created_at
+        FROM job_outbox
+        WHERE status = 'pending'
+        ORDER BY created_at ASC
+        LIMIT $1
+        """,
+        limit,
+    )
+    out = []
+    for r in rows:
+        d = _row_to_dict(r)
+        if isinstance(d.get("payload"), str):
+            d["payload"] = json.loads(d["payload"])
+        out.append(d)
+    return out
+
+
+async def get_idempotency_response(idempotency_key: str, endpoint: str) -> Optional[dict]:
+    pool = await get_pool()
+    row = await pool.fetchrow(
+        "SELECT response_json FROM api_idempotency_keys WHERE idempotency_key = $1 AND endpoint = $2",
+        idempotency_key,
+        endpoint,
+    )
+    if not row:
+        return None
+    val = row["response_json"]
+    return json.loads(val) if isinstance(val, str) else val
+
+
+class IdempotencyConflictError(Exception):
+    """Raised when an Idempotency-Key is reused on the same endpoint with a different payload."""
+    pass
+
+
+def compute_request_hash(payload: dict) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def insert_jobs_with_outbox_batch(
+    jobs_spec: list[dict],
+    experiment_spec: Optional[dict] = None,
+    idempotency_key: Optional[str] = None,
+    idempotency_endpoint: Optional[str] = None,
+    idempotency_response: Optional[dict] = None,
+    idempotency_request_hash: Optional[str] = None,
+) -> dict:
+    """
+    Atomically persist an optional experiment, all jobs + job_outbox rows,
+    and an optional api_idempotency_keys record in one PostgreSQL transaction.
+
+    Concurrency & fingerprint safety:
+    - Inserts into api_idempotency_keys FIRST with ON CONFLICT (idempotency_key, endpoint)
+      DO NOTHING RETURNING idempotency_key. Concurrent same-key transactions block on
+      the first transaction's row lock until it commits or rolls back.
+    - If a conflict occurs, verifies request_hash matches; raises IdempotencyConflictError
+      on payload mismatch or returns the committed response without inserting duplicate jobs.
+    """
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if idempotency_key and idempotency_endpoint and idempotency_response is not None:
+                req_hash = idempotency_request_hash or ""
+                claimed_row = await conn.fetchrow(
+                    """
+                    INSERT INTO api_idempotency_keys (
+                        idempotency_key, endpoint, request_hash, response_json, created_at
+                    )
+                    VALUES ($1, $2, $3, $4::jsonb, NOW())
+                    ON CONFLICT (idempotency_key, endpoint) DO NOTHING
+                    RETURNING idempotency_key
+                    """,
+                    idempotency_key,
+                    idempotency_endpoint,
+                    req_hash,
+                    json.dumps(idempotency_response, default=str),
+                )
+                if claimed_row is None:
+                    existing = await conn.fetchrow(
+                        """
+                        SELECT request_hash, response_json
+                        FROM api_idempotency_keys
+                        WHERE idempotency_key = $1 AND endpoint = $2
+                        """,
+                        idempotency_key,
+                        idempotency_endpoint,
+                    )
+                    if existing:
+                        if req_hash and existing["request_hash"] != req_hash:
+                            raise IdempotencyConflictError(
+                                f"Idempotency-Key '{idempotency_key}' was already used on '{idempotency_endpoint}' with a different or unverified request payload."
+                            )
+                        val = existing["response_json"]
+                        return {
+                            "deduplicated": True,
+                            "response": json.loads(val) if isinstance(val, str) else val,
+                        }
+
+            if experiment_spec is not None:
+                await conn.execute(
+                    """
+                    INSERT INTO experiments (
+                        experiment_id, name, description, dataset_name, category,
+                        models, status, total_prompts, total_evaluations, created_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, NOW())
+                    """,
+                    experiment_spec["experiment_id"],
+                    experiment_spec["name"],
+                    experiment_spec.get("description", ""),
+                    experiment_spec.get("dataset_name", "custom"),
+                    experiment_spec.get("category", "general"),
+                    experiment_spec["models"],
+                    experiment_spec["total_prompts"],
+                    experiment_spec["total_prompts"] * len(experiment_spec["models"]),
+                )
+
+            inserted_jobs = []
+            for spec in jobs_spec:
+                rubric_json = json.dumps(spec["rubric"]) if spec.get("rubric") is not None else None
+                payload_json = json.dumps(spec["outbox_payload"], default=str)
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO jobs (
+                        job_id, prompt, models, rubric, priority, status, created_at,
+                        experiment_id, comparison_id, category, reference_answer,
+                        deterministic_check, temperature, max_tokens
+                    )
+                    VALUES ($1, $2, $3, $4, $5, 'queued', NOW(), $6, $7, $8, $9, $10, $11, $12)
+                    RETURNING job_id, created_at, status
+                    """,
+                    spec["job_id"],
+                    spec["prompt"],
+                    spec["models"],
+                    rubric_json,
+                    spec.get("priority", 5),
+                    spec.get("experiment_id"),
+                    spec.get("comparison_id"),
+                    spec.get("category", "general"),
+                    spec.get("reference_answer"),
+                    spec.get("deterministic_check"),
+                    spec.get("temperature"),
+                    spec.get("max_tokens", 1024),
+                )
+                inserted_jobs.append(_row_to_dict(row))
+                await conn.execute(
+                    """
+                    INSERT INTO job_outbox (outbox_id, job_id, payload, status, created_at)
+                    VALUES ($1, $2, $3::jsonb, 'pending', NOW())
+                    ON CONFLICT (job_id) DO NOTHING
+                    """,
+                    uuid.uuid4(),
+                    spec["job_id"],
+                    payload_json,
+                )
+
+    return {"deduplicated": False, "jobs": inserted_jobs}
 
 
 async def update_job_status(job_id: uuid.UUID, status: str) -> None:

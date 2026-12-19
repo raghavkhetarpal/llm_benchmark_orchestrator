@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import uuid
 import pytest
 from httpx import AsyncClient, ASGITransport
@@ -9,7 +10,8 @@ from api.main import app, lifespan
 from db.postgres import get_pool
 
 # Use a reasonably fast model for integration testing to avoid long test runs
-TEST_MODEL = "qwen/qwen3.8-27b"
+TEST_MODEL = os.getenv("INTEGRATION_TEST_MODEL", "qwen/qwen3.8-27b")
+INTEGRATION_CROSS_MODEL = os.getenv("INTEGRATION_CROSS_MODEL", "openai/gpt-oss-20b")
 TEST_PROMPT = "This is an integration test. Reply with 'OK'."
 
 import subprocess
@@ -21,7 +23,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Use a reasonably fast model for integration testing to avoid long test runs
-TEST_MODEL = "qwen/qwen3.8-27b"
+TEST_MODEL = os.getenv("INTEGRATION_TEST_MODEL", "qwen/qwen3.8-27b")
+INTEGRATION_CROSS_MODEL = os.getenv("INTEGRATION_CROSS_MODEL", "openai/gpt-oss-20b")
 TEST_PROMPT = "This is an integration test. Reply with 'OK'."
 
 import asyncpg
@@ -29,7 +32,7 @@ import asyncpg
 @pytest.fixture(scope="module", autouse=True)
 def run_server():
     server_process = subprocess.Popen(
-        ["uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8001", "--env-file", ".env"],
+        [sys.executable, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8001", "--env-file", ".env"],
         env=os.environ.copy()
     )
     # Wait for server to start
@@ -66,7 +69,8 @@ async def test_single_model_success():
         payload = {
             "prompt": TEST_PROMPT,
             "models": [TEST_MODEL],
-            "priority": 5
+            "priority": 5,
+            "max_tokens": 32,
         }
         res = await client.post("/benchmark/run", json=payload)
         assert res.status_code == 202
@@ -101,8 +105,9 @@ async def test_multi_model_success():
         # Submit
         payload = {
             "prompt": TEST_PROMPT,
-            "models": [TEST_MODEL, "openai/gpt-oss-20b"], # Two distinct valid models
-            "priority": 5
+            "models": [TEST_MODEL, INTEGRATION_CROSS_MODEL], # Two distinct valid models
+            "priority": 5,
+            "max_tokens": 32,
         }
         res = await client.post("/benchmark/run", json=payload)
         assert res.status_code == 202
@@ -125,65 +130,29 @@ async def test_multi_model_success():
             await conn.close()
 
 @pytest.mark.asyncio
-async def test_partial_failure():
-    """T37 (c) Partial failure (completed_with_errors)."""
+async def test_unknown_model_rejected_with_valid_model():
+    """Unknown model IDs are rejected before a job is persisted or enqueued."""
     async with AsyncClient(base_url="http://127.0.0.1:8001") as client:
-        # Submit
         payload = {
             "prompt": TEST_PROMPT,
             "models": [TEST_MODEL, "fake-model-123"],
-            "priority": 5
+            "priority": 5,
+            "max_tokens": 32,
         }
         res = await client.post("/benchmark/run", json=payload)
-        assert res.status_code == 202
-        job_id = res.json()["job_id"]
-        
-        # Poll
-        final_job = await wait_for_job(client, job_id, timeout=60)
-        assert final_job["status"] == "completed_with_errors"
-        assert len(final_job["results"]) == 2
-        
-        # Check that the real model has scores and the fake model doesn't
-        results = {r["model"]: r for r in final_job["results"]}
-        assert results[TEST_MODEL]["scores"]["total"] is not None
-        assert results["fake-model-123"]["scores"]["total"] is None
-        
-        # Verify DB
-        conn = await asyncpg.connect(os.environ["POSTGRES_DSN"])
-        try:
-            job_row = await conn.fetchrow("SELECT status FROM jobs WHERE job_id = $1", uuid.UUID(job_id))
-            assert job_row["status"] == "completed_with_errors"
-            
-            db_results = await conn.fetch("SELECT model, result_id FROM results WHERE job_id = $1", uuid.UUID(job_id))
-            assert len(db_results) == 2
-        finally:
-            await conn.close()
+        assert res.status_code == 400
+        assert "fake-model-123" in res.json()["message"]
 
 @pytest.mark.asyncio
-async def test_full_failure():
-    """T37 (d) Full failure (all models DLQ)."""
+async def test_all_unknown_models_rejected():
+    """A request containing only unknown models is rejected at intake."""
     async with AsyncClient(base_url="http://127.0.0.1:8001") as client:
-        # Submit
         payload = {
             "prompt": TEST_PROMPT,
             "models": ["fake-model-A", "fake-model-B"],
-            "priority": 5
+            "priority": 5,
+            "max_tokens": 32,
         }
         res = await client.post("/benchmark/run", json=payload)
-        assert res.status_code == 202
-        job_id = res.json()["job_id"]
-        
-        # Poll
-        final_job = await wait_for_job(client, job_id, timeout=60)
-        assert final_job["status"] == "completed_with_errors"
-        assert final_job["winner"] == "none"
-        
-        # Verify DB
-        conn = await asyncpg.connect(os.environ["POSTGRES_DSN"])
-        try:
-            db_results = await conn.fetch("SELECT model, result_id FROM results WHERE job_id = $1", uuid.UUID(job_id))
-            assert len(db_results) == 2
-            for r in db_results:
-                assert r["model"] in ("fake-model-A", "fake-model-B")
-        finally:
-            await conn.close()
+        assert res.status_code == 400
+        assert "fake-model-A" in res.json()["message"]

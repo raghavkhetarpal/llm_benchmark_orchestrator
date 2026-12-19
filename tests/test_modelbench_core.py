@@ -74,7 +74,9 @@ class TestApiRoutesWithoutDb:
 
         r_ds = client.get("/datasets")
         assert r_ds.status_code == 200
-        assert len(r_ds.json()["datasets"]) == 3
+        datasets = r_ds.json()["datasets"]
+        assert len(datasets) == 4
+        assert any(d["id"] == "support-regression-5" for d in datasets)
 
         r_demo = client.get("/demo/overview")
         assert r_demo.status_code == 200
