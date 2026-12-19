@@ -1,145 +1,99 @@
-# ModelBench — LLM Evaluation, Benchmarking & Observability Platform
+# ModelBench — LLM Benchmark Orchestrator
 
-> **ModelBench** transforms a distributed Python `asyncio` benchmark orchestrator into a full-stack LLM evaluation platform with a Next.js + TypeScript web interface, centralized free-tier model registry, Redis Streams durable job queue, LLM-as-a-judge rubric scoring, category-aware regression detection, and an isolated Interactive Demo Mode.
+**Live Public Demo (Vercel):** [https://modelbench-eight.vercel.app](https://modelbench-eight.vercel.app)
 
-![ModelBench Playground & Rubric Visualizations](docs/screenshots/playground_charts.png)
+**ModelBench** is a pre-release regression-check platform for teams shipping AI customer-support responses. It runs identical versioned test prompts across candidate LLM providers under shared quota controls, scores responses with a fixed LLM-as-a-judge + deterministic checks, and surfaces quality, latency, token usage, and upstream failures before a model change is released.
+
+### Public Demo Mode vs. Local Live-Inference Mode
+
+- **Public Demo Mode (`NEXT_PUBLIC_DEMO_ONLY=true`, hosted on Vercel):** Runs completely standalone with no FastAPI backend, PostgreSQL, Redis, or external LLM API keys. Serves sanitized recorded benchmark runs (`support-regression-5 v1.0.0`), measured infrastructure benchmark tables, interactive Recharts visualizations, and a 7-step simulated execution replay. Arbitrary live inference is disabled.
+- **Local Live-Inference Mode (Docker Compose):** Runs the full FastAPI API, independent worker processes, PostgreSQL/TimescaleDB, Redis Streams, and live free-tier LLM calls (Groq, Google Gemini, OpenRouter).
+
+| Overview (Public Demo) | Playground Execution Replay |
+|---|---|
+| ![ModelBench Overview](assets/screenshots/overview_demo.png) | ![ModelBench Playground Replay](assets/screenshots/playground_replay.png) |
 
 ---
 
-## Problem Statement & Target Users
+## Customer-Support Regression Workflow
 
-AI engineers and platform teams choosing between LLMs face three recurring questions:
-1. **Quality:** Which model produces better responses for a specific task category (coding, math, structured JSON, summarization)?
-2. **Latency & Reliability:** How do p50/p95/p99 latencies, token usage, and upstream rate-limit/503 failure rates compare across providers?
-3. **Stability:** Does a prompt edit improve scores (A/B testing), and is a model's quality degrading over time (regression monitoring)?
+1. **Select a versioned suite:** Use `support-regression-5` (`v1.0.0`, 5 synthetic customer-support prompts covering refund policy, account recovery, outage comms, billing triage, and JSON ticket routing) or `core-eval-7` / custom CSV/JSON via `/experiments` or `/playground`.
+2. **Dispatch matched runs:** Submit the same prompts and generation settings (`temperature`, `max_tokens`) across selectable free-tier models (`qwen/qwen3.8-27b` on Groq, `gemini-3.5-flash-lite` on Gemini, `google/gemma-4-26b-a4b-it:free` on OpenRouter).
+3. **Inspect results & failures:** Review per-prompt rubric scores (`accuracy`, `relevance`, `coherence`, `safety`, `conciseness`), deterministic check outcomes (`contains`, `json_valid`, etc.), end-to-end latency, total token usage, and explicit `rate_limit` / `empty_response` failures in the minimal Pico.css UI (`/playground`, `/experiments`, `/history`, `/leaderboard`, `/monitor`, `/alerts`).
 
 ---
 
 ## Architecture
 
 ```mermaid
-graph LR
-    UI["Next.js 15 Frontend (frontend/)<br/>10 Views + Recharts + Demo Mode"] -->|"REST / WS"| API["FastAPI Backend (api/main.py)<br/>Rate Limit + CORS + Registry"]
-    API -->|"XADD (high/normal/low)"| Redis["Redis 7<br/>Streams + Metrics Cache + Events"]
-    API -->|"asyncpg"| PG["PostgreSQL 15 + TimescaleDB<br/>5 Tables + Hypertable"]
-    Redis -->|"XREADGROUP / XAUTOCLAIM"| Worker["Dispatcher & Worker Runner<br/>QuotaManager + FairQueue + Backoff"]
-    Worker -->|"Semaphore Bounded"| Providers["Groq · Google Gemini · OpenRouter<br/>(OpenAI BYOK disabled by default)"]
-    Worker -->|"Isolated Judge Semaphore"| Judge["LLM-as-a-Judge Chain<br/>gpt-oss-120b → qwen3.8-27b → gemini-3.5-flash-lite"]
-    Judge --> PG
+flowchart LR
+    UI["Next.js 15 + Pico.css UI (:3000)\n10 Views + Recharts + Demo Mode"] -->|HTTP / WS| API["FastAPI API (:8000)\nOutbox + Idempotency"]
+    API -->|TX: jobs + job_outbox + idempotency| PG[("PostgreSQL 15 + TimescaleDB\nUNIQUE(job_id, model)")]
+    API -->|Lua enqueue_units_atomic| RS[("Redis Streams\nhigh / normal / low")]
+    RS -->|WRR 5:3:2 + XAUTOCLAIM| W["Worker Processes (Dispatcher)\nQuotaManager + Heartbeat"]
+    W -->|Groq / Gemini / OpenRouter :free| LLM["External Free-Tier Providers"]
+    W -->|Fixed Groq Judge json_object| J["openai/gpt-oss-120b\n(JUDGE_STRICT=true)"]
+    J -->|ON CONFLICT DO NOTHING| PG
+    W -->|Lua ack_if_owner| RS
 ```
 
-### Job Execution Lifecycle
-
-`Submitted` → `Queued` (Redis Streams priority lane or HeapPriorityQueue) → `Dispatched` (QuotaManager + WeightedFairQueue) → `Executing` (Semaphore-bounded provider SDK) → `Evaluating` (Prompt-injection-isolated LLM Judge + deterministic checks) → `Persisted` (`UNIQUE (job_id, model)` idempotent insert + TimescaleDB `latency_series`) → `Completed` (`done` | `completed_with_errors` | `failed`)
-
----
-
-## Verified Free-Tier Model & Provider Support (2026-12-07)
-
-All 10 default-enabled models were verified against live provider APIs on `2026-12-07`:
-
-| Provider | Model ID | Free Tier | Context | Role |
-|---|---|---|---|---|
-| **Groq** | `openai/gpt-oss-120b` | Yes (1,000 RPD / 8,000 TPM) | 128K | Inference + **Primary Judge** |
-| **Groq** | `openai/gpt-oss-20b` | Yes (1,000 RPD / 8,000 TPM) | 128K | Fast 20B reasoning |
-| **Groq** | `qwen/qwen3.8-27b` | Yes (1,000 RPD / 8,000 TPM) | 128K | Inference + **Fallback Judge #1** |
-| **Groq** | `allam-2-7b` | Yes (1,000 RPD / 8,000 TPM) | 4K | Lightweight 7B baseline |
-| **Google Gemini** | `gemini-3.5-flash-lite` | Yes (AI Studio Free Tier) | 1M | Inference + **Fallback Judge #2** |
-| **Google Gemini** | `gemini-3.8-flash` | Yes (AI Studio Free Tier) | 1M | Frontier Flash (transient 503s retried) |
-| **OpenRouter** | `google/gemma-4-26b-a4b-it:free` | Yes (20 RPM / 50 RPD shared) | 256K | Gemma 4 open-weight (`cost=0`) |
-| **OpenRouter** | `nvidia/nemotron-3.5-lightning:free` | Yes (20 RPM / 50 RPD shared) | 1M | NVIDIA Nemotron (`cost=0`) |
-| **OpenRouter** | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | Yes (20 RPM / 50 RPD shared) | 256K | Nemotron 3 Nano (`cost=0`) |
-| **OpenRouter** | `openrouter/free` | Yes (20 RPM / 50 RPD shared) | 200K | Zero-cost `:free` auto-router |
-| **OpenAI (BYOK)** | `gpt-4o` | **No** (Requires prepaid billing) | 128K | Disabled by default (`ENABLE_PAID_MODELS=false`) |
-
-See [docs/API_COMPATIBILITY_REPORT.md](docs/API_COMPATIBILITY_REPORT.md) for full verification details.
+- **API (`api/`):** FastAPI service handling `/benchmark/run`, `/benchmark/compare`, `/experiments`, `/models`, `/providers`, `/datasets`, `/metrics/*`, `/alerts`, and `/health`. Single- and multi-job submissions persist jobs, `job_outbox` rows, and `(idempotency_key, endpoint)` `request_hash` fingerprints inside one PostgreSQL transaction before enqueueing to Redis Streams.
+- **Queue & Workers (`scheduler/`):** Redis Streams (`high` / `normal` / `low` priority lanes) with shared Redis WRR lane cursor (`5:3:2`), `XAUTOCLAIM` stale-job recovery, best-effort PEL claim heartbeats (`renew_claim_if_owner`), atomic Lua `ack_if_owner`, and bounded `RATE_LIMIT_MAX_RETRIES` (`1` by default) respecting `Retry-After`.
+- **Quota Control (`scheduler/quota_manager.py`):** Redis Lua sliding-window RPM, 90% TPM reservation, daily RPD, and cooldown tracking across worker processes (failing closed in `redis_streams` mode if Redis is unreachable).
+- **Evaluation (`evaluator/`):** Prompt-injection-isolated `LLMJudge` (`<untrusted_prompt>` / `<untrusted_response>` delimiter escaping), optional deterministic checks, `response_format={"type": "json_object"}` with at most one bounded correction retry, and empty-response rejection (`error_kind="empty_response"`, unscored). In `JUDGE_STRICT=true` mode, scoring uses a single fixed Groq judge (`openai/gpt-oss-120b`) independent of candidate models.
+- **Storage (`db/`):** PostgreSQL 15 + TimescaleDB with `UNIQUE(job_id, model)` idempotent result + score transactions.
+- **Frontend (`frontend/`):** Next.js 15 + TypeScript + Pico.css v2 (`data-theme="light"`, centered `1024px` layout, no silent demo fallbacks, free-tier-only model selection).
 
 ---
 
-## Key Features
+## Local Run Instructions
 
-- **LLM Playground (`/playground`):** Side-by-side multi-model execution, progressive polling, 5-dimension radar/bar charts, judge rationales, copy & JSON/CSV export.
-- **Batch Experiments (`/experiments`):** Run built-in datasets (`core-eval-7`, `coding-algorithms`, `math-and-logic`) or upload CSV/JSON datasets with validation and free-tier batch caps.
-- **Prompt A/B Testing (`/ab-testing`):** Compare baseline vs. candidate prompts across identical models with per-dimension score deltas.
-- **Leaderboard (`/leaderboard`):** Filterable by time window, category, and provider, with Quality vs. p50 Latency Pareto scatter plot.
-- **Live Monitor (`/monitor`):** Real-time WebSocket (`WS /ws/metrics`) queue depth, worker pool utilization, provider RPM/TPM/RPD quota status, DLQ count, and backend lifecycle event feed.
-- **Regression Alerts (`/alerts`):** Category-aware sliding-window detector (`REGRESSION_WINDOW`, `REGRESSION_THRESHOLD`).
-- **Searchable History (`/history`) & Settings (`/settings`):** Paginated history, dynamic model/provider status, Light/Dark theme, and isolated **Interactive Demo Mode** (no API keys required).
-
----
-
-## Reproducible Infrastructure Benchmark
-
-Executed via `python scripts/benchmark_infra.py` on `2026-12-07` (`macOS arm64`, `Python 3.11.18`, `10 CPUs`) using `DeterministicMockWorker` (`20ms` simulated provider latency, `N=100` priority-queued jobs per run; see [docs/BENCHMARK_RESULTS.json](docs/BENCHMARK_RESULTS.json)):
-
-| Concurrency | Wall Clock | Throughput | Queue Wait (p50) | End-to-End (p50) | End-to-End (p99) |
-|---|---|---|---|---|---|
-| 2 | 1.097 s | 91.16 jobs/sec | 0.44 ms | 571.87 ms | 1096.88 ms |
-| 5 | 0.4378 s | 228.41 jobs/sec | 1.41 ms | 242.64 ms | 438.00 ms |
-| 10 | 0.2229 s | 448.59 jobs/sec | 1.94 ms | 133.88 ms | 223.62 ms |
-| 20 | 0.1114 s | 897.98 jobs/sec | 2.44 ms | 66.66 ms | 112.29 ms |
-
-*Limitation: Infrastructure benchmark uses deterministic mock delays (`20ms`) in memory and does not reflect upstream LLM API latency or rate limits.*
-
----
-
-## Quick Start (Docker Compose)
+### Docker Compose (Recommended)
 
 ```bash
 cp .env.example .env
-# Optional for Live Mode: add GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
-# Demo Mode works in the UI without any API keys.
+# Add free-tier keys: GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY
+# Keep ENABLE_PAID_MODELS=false (OpenAI gpt-4o is disabled by default)
 
-docker compose up --build
+JUDGE_STRICT=true JUDGE_CONCURRENCY=1 RATE_LIMIT_MAX_RETRIES=1 docker compose up -d --build
 ```
 
 - **Frontend:** `http://localhost:3000`
-- **FastAPI Docs (OpenAPI):** `http://localhost:8000/docs`
+- **FastAPI OpenAPI Docs:** `http://localhost:8000/docs`
 - **Health Check:** `http://localhost:8000/health`
 
-### Local Development
+### Local Backend & Frontend
 
 ```bash
-# 1. Start Postgres (5433) + Redis (6380)
 docker compose up -d postgres redis
 
-# 2. Backend
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn api.main:app --reload --port 8000
+# In a separate terminal:
+python -m scheduler.worker_runner
 
-# 3. Frontend
 cd frontend && npm install && npm run dev
 ```
 
 ---
 
-## Testing
+## Verified Evidence
 
-```bash
-# Unit tests (45 tests, mocked providers — zero API quota used)
-PYTHONPATH="." pytest tests/test_heap_queue.py tests/test_fair_queue.py tests/test_judge.py tests/test_regression.py tests/test_worker_pool.py tests/test_modelbench_core.py -v
-
-# Opt-in live integration tests (requires Postgres, Redis, GROQ_API_KEY)
-PYTHONPATH="." pytest tests/test_integration.py -v
-
-# Frontend checks
-cd frontend && npm run typecheck && npm run lint && npm run build
-```
+- **Backend unit & reliability suite:** `PYTHONPATH="." .venv/bin/pytest tests/test_judge.py tests/test_heap_queue.py tests/test_fair_queue.py tests/test_regression.py tests/test_worker_pool.py tests/test_modelbench_core.py tests/test_p0_p1_queue.py tests/test_benchmark_systems_metrics.py -v` (**70 passed** with mocked providers and isolated local PostgreSQL/Redis test namespaces).
+- **Frontend static checks:** `cd frontend && npm run typecheck && npm run lint && npm run build` (0 errors, 13 static routes).
+- **Pre-release support regression benchmark (`support-regression-5` `v1.0.0`, 5 synthetic prompts, `temperature=0`, `max_tokens=256`, `15s` pacing, fixed Groq judge `openai/gpt-oss-120b`):**
+  - `qwen/qwen3.8-27b` (Groq): `5/5` submitted, `5/5` non-empty, `5/5` scored (`8.8–10.0`, `240–888 ms`, `95–313` total tokens), `0` errors.
+  - `gemini-3.5-flash-lite` (Gemini): `5/5` submitted, `5/5` non-empty, `5/5` scored (`9.4–10.0`, `1,060–1,990 ms`, `81–303` total tokens), `0` errors.
+  - `google/gemma-4-26b-a4b-it:free` (OpenRouter): `5/5` submitted, `3/5` non-empty, `3/5` scored (`9.8` on Prompts 2–4, `3,055–6,241 ms`, `83–274` total tokens), `2/5` failed (`HTTP 429 rate_limit`, `retry_count=1` on Prompts 1 and 5).
+- **Paid-model record:** `gpt-4o` (OpenAI) is disabled (`ENABLE_PAID_MODELS=false`). In an earlier authorized integration run, `gpt-4o` returned `HTTP 429` due to no account credits and produced no successful result; it was not retried.
 
 ---
 
-## Security Considerations & Known Limitations
+## Known Limitations
 
-- **API Protection:** Configurable `CORS_ORIGINS`, sliding-window IP rate limiting (`API_RATE_LIMIT_RPM`), sanitized `500` error responses, and optional `API_AUTH_TOKEN` Bearer protection on mutating endpoints.
-- **Prompt Injection Defense:** Judge prompts wrap untrusted inputs inside `<untrusted_prompt>` / `<untrusted_response>` tags with explicit delimiter escaping.
-- **Known Limitations:** LLM-as-a-judge scores remain heuristic estimates (subject to verbosity/self-preference bias); OpenRouter `:free` accounts share a 50 RPD upstream cap unless topped up; single-host Docker Compose is intended for local/portfolio deployment (public cloud hosting of full backend requires managed Postgres/Redis).
-
----
-
-## Documentation
-
-- [docs/REPOSITORY_AUDIT.md](docs/REPOSITORY_AUDIT.md) — Original repository forensic audit
-- [docs/API_COMPATIBILITY_REPORT.md](docs/API_COMPATIBILITY_REPORT.md) — Live provider/model verification report
-- [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md) — Technical deep-dive & interview Q&A
-- [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) — 90–120s recruiter walkthrough script
+- **At-least-once external provider calls:** Worker crashes after provider invocation or visibility-timeout expiry can repeat upstream LLM requests; PostgreSQL `UNIQUE(job_id, model)` deduplicates persisted rows only.
+- **Process-local DRR & best-effort heartbeat:** `DeficitRoundRobinScheduler` buffering is process-local per worker, and PEL claim renewal (`renew_claim_if_owner`) is best-effort.
+- **Conservative TPM heuristic:** Pre-dispatch token reservations use `len(prompt) // 4 + max_tokens` rather than an exact tokenizer.
+- **Free-tier quota & sample size:** OpenRouter `:free` endpoints can still return `HTTP 429` under shared upstream load even with `15s` pacing; the 5-prompt synthetic run is a portfolio demonstration, not a statistically significant or production-readiness claim.
+- **UI table headers:** Pico.css v2 is used without custom CSS, so sticky table headers are omitted.
